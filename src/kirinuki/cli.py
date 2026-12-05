@@ -1,6 +1,6 @@
 """kirinuki のコマンド。
 
-  kirinuki scenes --youtube URL            得点の場面の一覧を出す
+  kirinuki scenes --youtube URL            得点の場面の一覧を出す（試合データが無い試合は --video で画面から拾う）
   kirinuki cut 動画.mp4 --youtube URL ...   選んだ場面を切ってつなぎ、投稿の文を書く
   kirinuki ledger --youtube URL            同じ試合から書き出した長さの合計を見る・外す
 """
@@ -11,7 +11,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import caption, matchdata, rules as rules_mod
+from . import caption, matchdata, rules as rules_mod, scoreboard
 from .cut import probe, render, segments, total_seconds
 from .scenes import Scene, read_scenes, write_scenes
 from .select import Filter, apply
@@ -19,10 +19,16 @@ from .youtube import video_id
 
 DEFAULT_RULES = "nihon-senshuken-2026"
 DEFAULT_LEDGER = Path.home() / ".kirinuki" / "ledger.json"
+DEFAULT_READS = Path.home() / ".kirinuki" / "reads"
+ISSUES_URL = "https://github.com/kinjo-ryura/handball-kirinuki/issues"
+SCREEN_ONLY = "画面のスコア表示から拾った場面には、得点者と試合時計がありません。--pick か --team で選んでください。"
 
 
 def _load_scenes(args) -> tuple[str, list[Scene], dict | None]:
-    """場面を取る。--scenes があればそのファイル（試合は None）、なければ配信の試合データ。"""
+    """場面を取る。--scenes があればそのファイル、次に配信の試合データ、無ければ動画の画面のスコア表示。
+
+    試合データから取ったときだけ 3 つ目に試合を返す（ほかは None）。
+    """
     vid = video_id(args.youtube)
     if getattr(args, "scenes", None):
         return vid, read_scenes(Path(args.scenes)), None
@@ -30,15 +36,47 @@ def _load_scenes(args) -> tuple[str, list[Scene], dict | None]:
         match = matchdata.load_match(args.match)
         if matchdata.video_id_of(match) != vid:
             raise SystemExit(f"試合 {args.match} の動画は {matchdata.video_id_of(match)} で、--youtube の {vid} と違います")
-    else:
-        found = matchdata.find_by_video(vid)
-        if found is None:
-            raise SystemExit(
-                f"動画 {vid} の試合は配信されている試合データにありません。\n"
-                "配信されるのを待つか、得点の秒を書いた一覧を --scenes で渡してください。"
-            )
-        _, match = found
-    return vid, matchdata.scenes_from_match(match), match
+        return vid, matchdata.scenes_from_match(match), match
+    found = matchdata.find_by_video(vid)
+    if found is not None:
+        return vid, matchdata.scenes_from_match(found[1]), found[1]
+    if not getattr(args, "video", None):
+        raise SystemExit(
+            f"動画 {vid} の試合は配信されている試合データにありません。\n"
+            "手元の動画を --video で渡すと、画面のスコア表示から得点の場面を拾います（得点者は出ません）。"
+        )
+    return vid, _from_screen(args, vid), None
+
+
+def _from_screen(args, vid: str) -> list[Scene]:
+    print(f"動画 {vid} の試合は配信されている試合データにないので、画面のスコア表示から得点を拾います。", file=sys.stderr)
+
+    shown = []
+
+    def progress(done: float, total: float) -> None:
+        shown.append(done)
+        print(f"\r  スコア表示を読んでいます… {min(100, done / total * 100):3.0f}%", end="", file=sys.stderr, flush=True)
+
+    try:
+        scenes, style = scoreboard.read_video(
+            Path(args.video), vid, args.left or "左", args.right or "右",
+            style_id=args.style, cache_dir=Path(args.reads), progress=progress)
+    except scoreboard.Unreadable as e:
+        if shown:
+            print(file=sys.stderr)
+        why = (f"登録してある表示では、画面の {e.value:.0%} しか読めませんでした" if e.reason == "read-rate"
+               else f"「{e.style.title}」として読みましたが、読みの {1 - e.value:.0%} がスコアの進み方と合いません。"
+                    "表示の様式が違うか、1 本の動画に試合が 2 つ以上入っています")
+        raise SystemExit(
+            f"この配信のスコア表示は読めません（{why}）。\n"
+            f"新しい表示の配信なら、kirinuki を新しくすると読めることがあります。読めないままなら {ISSUES_URL} で知らせてください。\n"
+            "得点の秒を書いた一覧を --scenes で渡しても切り抜けます。"
+        ) from None
+    if shown:
+        print(file=sys.stderr)
+    print(f"スコア表示（{style.title}）から {len(scenes)} 本の得点を拾いました。"
+          "得点者は分かりません。秒は数秒ずれることがあるので、切る前に --dry-run で区間を確かめてください。", file=sys.stderr)
+    return scenes
 
 
 def _print_table(scenes: list[Scene]) -> None:
@@ -71,7 +109,8 @@ def cmd_cut(args) -> int:
     if vid in rules.excluded_videos:
         raise SystemExit(f"この試合は切り抜きの対象外です（{rules.excluded_videos[vid]}）。")
     if match is None:
-        print(f"注意: 一覧から切るときは、{rules.title}の試合かどうかを確かめられません。", file=sys.stderr)
+        print(f"注意: 試合データの無い試合は、{rules.title}の試合かどうかを確かめられません。投稿する前に確かめてください。",
+              file=sys.stderr)
     else:
         played = matchdata.match_date(match)
         if played is not None and not rules.covers_match(played):
@@ -80,6 +119,9 @@ def cmd_cut(args) -> int:
                 f"切り抜けるのは {rules.match_start}〜{rules.match_end} の試合だけです。"
             )
     f = _filter_of(args)
+    if scenes and all(x.source == "score-display" for x in scenes) and (
+            f.player or f.jersey is not None or f.half or f.from_time or f.to_time):
+        raise SystemExit(SCREEN_ONLY)
     if f.is_empty():
         raise SystemExit("場面を選んでください（--pick / --team / --player / --jersey / --half / --from / --to）。")
     chosen = apply(scenes, f)
@@ -114,7 +156,7 @@ def cmd_cut(args) -> int:
     render(video, segs, out, mute=args.mute)
     ledger.record(vid, str(out.resolve()), total)
 
-    home, away = matchdata.team_names(match) if match is not None else (None, None)
+    home, away = matchdata.team_names(match) if match is not None else (args.left, args.right)
     txt = out.with_suffix(".txt")
     txt.write_text(caption.text(rules, vid, home, away, chosen, segs) + "\n---\n" +
                    caption.notes(rules, total, ledger.total(vid)), encoding="utf-8")
@@ -143,9 +185,14 @@ def build_parser() -> argparse.ArgumentParser:
     def source(sp):
         sp.add_argument("--youtube", required=True, help="配信の URL か動画 ID")
         sp.add_argument("--match", help="試合データのファイルか slug（省略すると配信の試合データから動画 ID で探す）")
+        sp.add_argument("--left", help="スコア表示の左のチームの名前（画面から拾うときだけ。既定「左」）")
+        sp.add_argument("--right", help="スコア表示の右のチームの名前（画面から拾うときだけ。既定「右」）")
+        sp.add_argument("--style", help="スコア表示の様式を決めて読む（既定は自動で選ぶ）")
+        sp.add_argument("--reads", default=str(DEFAULT_READS), help=argparse.SUPPRESS)
 
     sp = sub.add_parser("scenes", help="得点の場面の一覧を出す")
     source(sp)
+    sp.add_argument("--video", help="手元の配信の動画ファイル（試合データが無い試合は、画面のスコア表示から拾う）")
     sp.add_argument("--out", help="一覧を CSV で書く")
     sp.set_defaults(func=cmd_scenes)
 

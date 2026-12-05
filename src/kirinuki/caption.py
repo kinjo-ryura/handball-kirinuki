@@ -9,12 +9,13 @@ from .youtube import watch_url
 
 
 def describe(scene: Scene) -> str:
-    who = scene.scorer or scene.team
-    if scene.scorer and scene.jersey is not None:
-        who = f"{scene.jersey} {scene.scorer}"
+    """1 本の得点を 1 行で。得点者が分からなければチームだけ（例「前半 01:40 7 山田 太郎（ホーム）1-0」「左 3-2」）。"""
     when = ""
     if scene.match_seconds is not None:
         when = ("前半 " if scene.half == 1 else "後半 " if scene.half == 2 else "") + scene.match_time + " "
+    if not scene.scorer:
+        return f"{when}{scene.team} {scene.score}"
+    who = f"{scene.jersey} {scene.scorer}" if scene.jersey is not None else scene.scorer
     return f"{when}{who}（{scene.team}）{scene.score}"
 
 

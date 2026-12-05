@@ -115,3 +115,59 @@ def test_cut_from_scenes_file_warns(tiny_video, short_match, tmp_path, capsys):
     assert cli.main(["cut", str(tiny_video), "--youtube", VIDEO_ID, "--scenes", str(scenes), "--pick", "1",
                      "--ledger", str(tmp_path / "ledger.json"), "--out", str(tmp_path / "out.mp4")]) == 0
     assert "確かめられません" in capsys.readouterr().err
+
+
+# ---- 試合データの無い試合（画面のスコア表示から拾う） ------------------------------------------------
+
+@pytest.fixture(scope="module")
+def screen_video(tmp_path_factory):
+    from drawing import SPLIT, score_video
+
+    path = tmp_path_factory.mktemp("screen") / "s.mp4"
+    return score_video(path, SPLIT, [(0, 0, 0), (20, 1, 0), (48, 1, 1), (70, 2, 1)], 90)
+
+
+@pytest.fixture
+def no_match_data(monkeypatch):
+    from drawing import SPLIT
+
+    monkeypatch.setattr(cli.matchdata, "find_by_video", lambda vid: None)
+    monkeypatch.setattr(cli.scoreboard, "styles", lambda: [SPLIT])
+
+
+def _screen(args, tmp_path):
+    return cli.main([*args, "--youtube", VIDEO_ID, "--reads", str(tmp_path / "reads")])
+
+
+def test_scenes_without_match_data_asks_for_the_video(no_match_data, tmp_path):
+    with pytest.raises(SystemExit, match="--video"):
+        _screen(["scenes"], tmp_path)
+
+
+def test_scenes_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
+    out = tmp_path / "s.csv"
+    assert _screen(["scenes", "--video", str(screen_video), "--left", "赤", "--right", "青", "--out", str(out)],
+                   tmp_path) == 0
+    got = capsys.readouterr()
+    assert "得点者は分かりません" in got.err
+    assert "1-0  赤" in got.out and "1-1  青" in got.out and "2-1  赤" in got.out
+    rows = out.read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 4 and all(r.endswith(",score-display") for r in rows[1:])
+
+
+def test_cut_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
+    assert _screen(["cut", str(screen_video), "--team", "青", "--left", "赤", "--right", "青",
+                    "--ledger", str(tmp_path / "ledger.json"), "--out", str(tmp_path / "out.mp4")], tmp_path) == 0
+    assert "確かめられません" in capsys.readouterr().err
+    txt = (tmp_path / "out.txt").read_text(encoding="utf-8")
+    assert "赤 vs 青" in txt and "\n青 1-1\n" in txt
+
+
+def test_cut_from_the_screen_has_no_scorer_or_clock(no_match_data, screen_video, tmp_path):
+    with pytest.raises(SystemExit, match="得点者と試合時計がありません"):
+        _screen(["cut", str(screen_video), "--half", "1", "--out", str(tmp_path / "out.mp4")], tmp_path)
+
+
+def test_unknown_display_points_to_issues(no_match_data, tiny_video, tmp_path):
+    with pytest.raises(SystemExit, match="handball-kirinuki/issues"):
+        _screen(["scenes", "--video", str(tiny_video)], tmp_path)
