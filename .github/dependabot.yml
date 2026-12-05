@@ -1,0 +1,17 @@
+# Action は commit SHA で固定しているので、上流の更新は Dependabot が SHA と末尾のコメントを書き換えて持ってくる。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ['*']

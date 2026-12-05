@@ -1,0 +1,94 @@
+"""場面の前後を切り出し、1 本の動画につなぐ（ffmpeg）。"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from .scenes import Scene
+
+
+@dataclass(frozen=True)
+class Segment:
+    start: float
+    end: float
+
+    @property
+    def seconds(self) -> float:
+        return self.end - self.start
+
+
+def segments(scenes: list[Scene], before: float, after: float, video_seconds: float | None = None) -> list[Segment]:
+    """場面ごとに [得点 − before, 得点 + after] を取り、重なる区間はつなげる。"""
+    raw = []
+    for s in sorted(scenes, key=lambda s: s.video_seconds):
+        start = max(0.0, s.video_seconds - before)
+        end = s.video_seconds + after
+        if video_seconds is not None:
+            end = min(end, video_seconds)
+        if end > start:
+            raw.append(Segment(start, end))
+    merged: list[Segment] = []
+    for seg in raw:
+        if merged and seg.start <= merged[-1].end:
+            merged[-1] = Segment(merged[-1].start, max(merged[-1].end, seg.end))
+        else:
+            merged.append(seg)
+    return merged
+
+
+def total_seconds(segs: list[Segment]) -> float:
+    return sum(s.seconds for s in segs)
+
+
+def ffmpeg_exe() -> str:
+    import imageio_ffmpeg
+
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+@dataclass(frozen=True)
+class Probe:
+    seconds: float | None
+    has_audio: bool
+
+
+_DURATION = re.compile(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def probe(video: Path, exe: str | None = None) -> Probe:
+    """動画の長さと音声の有無を ffmpeg の表示から読む。"""
+    res = subprocess.run([exe or ffmpeg_exe(), "-hide_banner", "-i", str(video)], capture_output=True, text=True)
+    err = res.stderr
+    if "No such file" in err or "Invalid data" in err:
+        raise SystemExit(f"動画を開けません: {video}")
+    m = _DURATION.search(err)
+    seconds = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
+    return Probe(seconds=seconds, has_audio=bool(re.search(r"Stream #\S+.*: Audio:", err)))
+
+
+def command(video: Path, segs: list[Segment], out: Path, audio: bool, exe: str) -> list[str]:
+    """区間ごとに入力を開き（-ss で頭出し）、concat フィルタで 1 本にして H.264 / AAC で書き出す。"""
+    cmd = [exe, "-hide_banner", "-loglevel", "error", "-y"]
+    for seg in segs:
+        cmd += ["-ss", f"{seg.start:.3f}", "-t", f"{seg.seconds:.3f}", "-i", str(video)]
+    streams = "".join(f"[{i}:v:0]" + (f"[{i}:a:0]" if audio else "") for i in range(len(segs)))
+    outs = "[v]" + ("[a]" if audio else "")
+    flt = f"{streams}concat=n={len(segs)}:v=1:a={1 if audio else 0}{outs}"
+    cmd += ["-filter_complex", flt, "-map", "[v]"]
+    if audio:
+        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "160k"]
+    cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)]
+    return cmd
+
+
+def render(video: Path, segs: list[Segment], out: Path, mute: bool = False) -> None:
+    exe = ffmpeg_exe()
+    info = probe(video, exe)
+    audio = info.has_audio and not mute
+    out.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(command(video, segs, out, audio, exe), capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"ffmpeg が失敗しました:\n{res.stderr.strip()}")
