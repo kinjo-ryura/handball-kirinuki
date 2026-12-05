@@ -1,0 +1,20 @@
+{
+  "title": "第78回日本ハンドボール選手権大会",
+  "guidelineURL": "https://www.handball.or.jp/game/2026/nihon_senshuken_news_detail.html?c=50&article_idno=1844",
+  "maxClipSeconds": 180,
+  "maxMatchSeconds": 600,
+  "requiredText": [
+    "#ハンド日本選手権2026",
+    "切り抜き元：日本ハンドボール協会公式配信"
+  ],
+  "urlRequiredOn": ["YouTube", "X"],
+  "matchDates": {
+    "start": "2026-12-08",
+    "end": "2026-12-20"
+  },
+  "period": {
+    "start": "2026-12-08",
+    "end": "2027-01-11"
+  },
+  "excludedVideos": {}
+}
