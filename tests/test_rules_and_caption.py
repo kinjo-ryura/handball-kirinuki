@@ -4,6 +4,7 @@ import pytest
 
 from kirinuki import caption, matchdata, rules
 from kirinuki.cut import Segment
+from kirinuki.scenes import Scene
 from kirinuki.youtube import video_id, watch_url
 
 
@@ -64,6 +65,11 @@ def test_caption_has_required_text_and_url(match):
     assert "https://www.youtube.com/watch?v=abcdefghijk&t=192s" in text
     assert "前半 01:40 7 山田 太郎（ホーム）1-0" in text
     assert "ホーム vs アウェイ" in text
+
+
+def test_caption_line_without_scorer():
+    s = Scene(no=1, video_seconds=10, team="左", score="3-2", source="score-display")
+    assert caption.describe(s) == "左 3-2"
 
 
 def test_tournament_dates():
