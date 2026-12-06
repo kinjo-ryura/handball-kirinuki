@@ -45,7 +45,11 @@ MIN_FIT = 0.8                # 読みのうち、得点の並びに乗った割�
 
 @dataclass(frozen=True)
 class Style:
-    """スコア表示の様式。位置は高さ `reference_height` の画面での px（手元の動画の大きさに合わせて伸ばす）。"""
+    """スコア表示の様式。位置は高さ `reference_height` の画面での px の `[x, y, 幅, 高さ]`（手元の動画の大きさに合わせて伸ばす）。
+
+    様式は `styles/` の JSON 1 つ。`invert` は明るい数字が暗い地に載る表示で true。数字は 7 セグメントの字形として読む。
+    足したら、その配信の動画で `kirinuki scenes --video` を回し、最後のスコアが合うことを確かめる。
+    """
 
     id: str
     title: str
