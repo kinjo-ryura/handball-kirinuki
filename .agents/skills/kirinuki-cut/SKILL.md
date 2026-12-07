@@ -6,7 +6,7 @@ description: kirinuki で、選んだ得点の場面を切ってつなぎ、切�
 # 切ってつなぐ
 
 ```sh
-uv run kirinuki cut <動画> --youtube <URL か動画 ID> <選び方> --out <名前>.mp4 --dry-run
+uv run kirinuki cut <動画> --youtube '<URL か動画 ID>' <選び方> --out <名前>.mp4 --dry-run
 ```
 
 `--dry-run` で区間と長さだけを見る。外すと書き出す。`--dry-run` でも `--out` が要る。
@@ -31,6 +31,6 @@ uv run kirinuki cut <動画> --youtube <URL か動画 ID> <選び方> --out <名
 同じ試合から書き出した合計は `~/.kirinuki/ledger.json` に残る。
 
 ```sh
-uv run kirinuki ledger --youtube <URL か動画 ID>                       # 合計を見る
-uv run kirinuki ledger --youtube <URL か動画 ID> --forget <名前>.mp4   # 投稿しなかった切り抜きを外す
+uv run kirinuki ledger --youtube '<URL か動画 ID>'                       # 合計を見る
+uv run kirinuki ledger --youtube '<URL か動画 ID>' --forget <名前>.mp4   # 投稿しなかった切り抜きを外す
 ```
