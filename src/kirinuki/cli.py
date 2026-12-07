@@ -86,7 +86,20 @@ def _print_table(scenes: list[Scene]) -> None:
         print(f"{s.no:>3}  {s.video_time:>8}  {half} {s.match_time:>5}  {s.score:>5}  {s.team}  {who}")
 
 
+def _unclippable(rules: rules_mod.Rules, vid: str, match: dict | None) -> str | None:
+    """決まりの上でこの試合を切り抜けない理由。切り抜ける・試合データが無くて確かめられないときは None。"""
+    if vid in rules.excluded_videos:
+        return f"この試合は切り抜きの対象外です（{rules.excluded_videos[vid]}）。"
+    if match is not None:
+        played = matchdata.match_date(match)
+        if played is not None and not rules.covers_match(played):
+            return (f"この試合（{played}）は{rules.title}の試合ではありません。"
+                    f"切り抜けるのは {rules.match_start}〜{rules.match_end} の試合だけです。")
+    return None
+
+
 def cmd_scenes(args) -> int:
+    rules = rules_mod.load(args.rules)
     vid, scenes, match = _load_scenes(args)
     if match is not None:
         home, away = matchdata.team_names(match)
@@ -95,6 +108,11 @@ def cmd_scenes(args) -> int:
     if args.out:
         write_scenes(Path(args.out), scenes)
         print(f"\n一覧を書きました: {args.out}")
+    # 場面を選び動画を用意してから切る段で止まらないよう、一覧の段で知らせる（handball-project#877）
+    why = _unclippable(rules, vid, match)
+    if why:
+        sys.stdout.flush()  # 表の後に出す（パイプで stdout だけ溜まると、注意が表の前に出る）
+        print(f"\n注意: {why}書き出す段で止まります。", file=sys.stderr)
     return 0
 
 
@@ -106,18 +124,12 @@ def _filter_of(args) -> Filter:
 def cmd_cut(args) -> int:
     rules = rules_mod.load(args.rules)
     vid, scenes, match = _load_scenes(args)
-    if vid in rules.excluded_videos:
-        raise SystemExit(f"この試合は切り抜きの対象外です（{rules.excluded_videos[vid]}）。")
+    why = _unclippable(rules, vid, match)
+    if why:
+        raise SystemExit(why)
     if match is None:
         print(f"注意: 試合データの無い試合は、{rules.title}の試合かどうかを確かめられません。投稿する前に確かめてください。",
               file=sys.stderr)
-    else:
-        played = matchdata.match_date(match)
-        if played is not None and not rules.covers_match(played):
-            raise SystemExit(
-                f"この試合（{played}）は{rules.title}の試合ではありません。"
-                f"切り抜けるのは {rules.match_start}〜{rules.match_end} の試合だけです。"
-            )
     f = _filter_of(args)
     if scenes and all(x.source == "score-display" for x in scenes) and (
             f.player or f.jersey is not None or f.half or f.from_time or f.to_time):
@@ -189,6 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--right", help="スコア表示の右のチームの名前（画面から拾うときだけ。既定「右」）")
         sp.add_argument("--style", help="スコア表示の様式を決めて読む（既定は自動で選ぶ）")
         sp.add_argument("--reads", default=str(DEFAULT_READS), help=argparse.SUPPRESS)
+        sp.add_argument("--rules", default=DEFAULT_RULES, help=f"大会の決まり（既定 {DEFAULT_RULES}）")
 
     sp = sub.add_parser("scenes", help="得点の場面の一覧を出す")
     source(sp)
@@ -211,7 +224,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--before", type=float, default=8.0, help="得点の何秒前から（既定 8）")
     sp.add_argument("--after", type=float, default=5.0, help="得点の何秒後まで（既定 5）")
     sp.add_argument("--mute", action="store_true", help="試合の音声を消す")
-    sp.add_argument("--rules", default=DEFAULT_RULES, help=f"大会の決まり（既定 {DEFAULT_RULES}）")
     sp.add_argument("--ledger", default=str(DEFAULT_LEDGER), help=argparse.SUPPRESS)
     sp.add_argument("--dry-run", action="store_true", help="書き出さずに区間と長さだけ見る")
     sp.set_defaults(func=cmd_cut)
