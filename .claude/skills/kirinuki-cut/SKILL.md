@@ -29,8 +29,4 @@ uv run kirinuki cut <動画> --youtube '<URL か動画 ID>' <選び方> --out <�
 ## 書き出した長さの記録
 
 同じ試合から書き出した合計は `~/.kirinuki/ledger.json` に残る。
-
-```sh
-uv run kirinuki ledger --youtube '<URL か動画 ID>'                       # 合計を見る
-uv run kirinuki ledger --youtube '<URL か動画 ID>' --forget <名前>.mp4   # 投稿しなかった切り抜きを外す
-```
+投稿しなかった切り抜きは合計から外す（`uv run kirinuki ledger --help`）。
