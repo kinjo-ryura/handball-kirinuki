@@ -39,8 +39,9 @@ def _cut(tiny_video, short_match, tmp_path, *extra):
 def test_scenes_prints_and_writes(short_match, tmp_path, capsys):
     out = tmp_path / "s.csv"
     assert cli.main(["scenes", "--youtube", VIDEO_ID, "--match", str(short_match), "--out", str(out)]) == 0
-    printed = capsys.readouterr().out
-    assert "ホーム vs アウェイ" in printed and "得点 4 本" in printed
+    got = capsys.readouterr()
+    assert "ホーム vs アウェイ" in got.out and "得点 4 本" in got.out
+    assert "注意" not in got.err
     assert out.read_text(encoding="utf-8").count("\n") == 5
 
 
@@ -105,6 +106,36 @@ def test_cut_refuses_other_tournament(tiny_video, tmp_path, short_match):
     m["match"]["date"] = "2025-12-21T00:00:00Z"
     short_match.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(SystemExit, match="試合ではありません"):
+        _cut(tiny_video, short_match, tmp_path, "--pick", "1")
+    assert not (tmp_path / "out.mp4").exists()
+
+
+def test_scenes_warns_other_tournament(short_match, capsys):
+    # 場面を選び動画を用意してから切る段で止まらないよう、一覧の段で知らせる（一覧は出す）
+    m = json.loads(short_match.read_text(encoding="utf-8"))
+    m["match"]["date"] = "2025-12-21T00:00:00Z"
+    short_match.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    assert cli.main(["scenes", "--youtube", VIDEO_ID, "--match", str(short_match)]) == 0
+    got = capsys.readouterr()
+    assert "得点 4 本" in got.out
+    assert "試合ではありません" in got.err and "書き出す段で止まります" in got.err
+
+
+def _exclude(monkeypatch):
+    real = cli.rules_mod.load
+    monkeypatch.setattr(cli.rules_mod, "load",
+                        lambda rid: dataclasses.replace(real(rid), excluded_videos={VIDEO_ID: "テストの理由"}))
+
+
+def test_scenes_warns_excluded_video(short_match, capsys, monkeypatch):
+    _exclude(monkeypatch)
+    assert cli.main(["scenes", "--youtube", VIDEO_ID, "--match", str(short_match)]) == 0
+    assert "対象外です（テストの理由）" in capsys.readouterr().err
+
+
+def test_cut_refuses_excluded_video(tiny_video, short_match, tmp_path, monkeypatch):
+    _exclude(monkeypatch)
+    with pytest.raises(SystemExit, match="対象外です"):
         _cut(tiny_video, short_match, tmp_path, "--pick", "1")
     assert not (tmp_path / "out.mp4").exists()
 
