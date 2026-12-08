@@ -2,9 +2,8 @@ from datetime import date
 
 import pytest
 
-from kirinuki import caption, matchdata, rules
+from kirinuki import caption, rules
 from kirinuki.cut import Segment
-from kirinuki.scenes import Scene
 from kirinuki.youtube import video_id, watch_url
 
 
@@ -56,20 +55,11 @@ def test_watch_url():
     assert watch_url("abcdefghijk", 1820.7) == "https://www.youtube.com/watch?v=abcdefghijk&t=1820s"
 
 
-def test_caption_has_required_text_and_url(match):
+def test_post_lines_are_required_text_and_url():
+    # 投稿の文は作らず、決まりが求めるものだけを出す（handball-project#882）
     r = rules.load("nihon-senshuken-2026")
-    scenes = matchdata.scenes_from_match(match)[:2]
-    text = caption.text(r, "abcdefghijk", "ホーム", "アウェイ", scenes, [Segment(192, 205), Segment(692, 705)])
-    for line in r.required_text:
-        assert line in text
-    assert "https://www.youtube.com/watch?v=abcdefghijk&t=192s" in text
-    assert "前半 01:40 7 山田 太郎（ホーム）1-0" in text
-    assert "ホーム vs アウェイ" in text
-
-
-def test_caption_line_without_scorer():
-    s = Scene(no=1, video_seconds=10, team="左", score="3-2", source="score-display")
-    assert caption.describe(s) == "左 3-2"
+    got = caption.post_lines(r, "abcdefghijk", [Segment(192, 205), Segment(692, 705)])
+    assert got == [*r.required_text, "https://www.youtube.com/watch?v=abcdefghijk&t=192s"]
 
 
 def test_tournament_dates():

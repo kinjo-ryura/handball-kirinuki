@@ -1,7 +1,7 @@
 """kirinuki のコマンド。
 
   kirinuki scenes --youtube URL            得点の場面の一覧を出す（試合データが無い試合は --video で画面から拾う）
-  kirinuki cut 動画.mp4 --youtube URL ...   選んだ場面を切ってつなぎ、投稿の文を書く
+  kirinuki cut 動画.mp4 --youtube URL ...   選んだ場面を切ってつなぎ、投稿に入れる決まった文を出す
   kirinuki ledger --youtube URL            同じ試合から書き出した長さの合計を見る・外す
 """
 
@@ -22,9 +22,10 @@ DEFAULT_LEDGER = Path.home() / ".kirinuki" / "ledger.json"
 DEFAULT_READS = Path.home() / ".kirinuki" / "reads"
 ISSUES_URL = "https://github.com/kinjo-ryura/handball-kirinuki/issues"
 SCREEN_ONLY = "画面のスコア表示から拾った場面には、得点者と試合時計がありません。--pick か --team で選んでください。"
+SCREEN_HINT ="手元の動画を --video で渡すと、画面のスコア表示から得点の場面を拾います（得点者は出ません）。"
 
 
-def _load_scenes(args) -> tuple[str, list[Scene], dict | None]:
+def _load_scenes(args, hint: str = SCREEN_HINT) -> tuple[str, list[Scene], dict | None]:
     """場面を取る。--scenes があればそのファイル、次に配信の試合データ、無ければ動画の画面のスコア表示。
 
     試合データから取ったときだけ 3 つ目に試合を返す（ほかは None）。
@@ -41,10 +42,7 @@ def _load_scenes(args) -> tuple[str, list[Scene], dict | None]:
     if found is not None:
         return vid, matchdata.scenes_from_match(found[1]), found[1]
     if not getattr(args, "video", None):
-        raise SystemExit(
-            f"動画 {vid} の試合は配信されている試合データにありません。\n"
-            "手元の動画を --video で渡すと、画面のスコア表示から得点の場面を拾います（得点者は出ません）。"
-        )
+        raise SystemExit(f"動画 {vid} の試合は配信されている試合データにありません。\n{hint}")
     return vid, _from_screen(args, vid), None
 
 
@@ -122,8 +120,11 @@ def _filter_of(args) -> Filter:
 
 
 def cmd_cut(args) -> int:
+    if not args.video and not args.dry_run:
+        raise SystemExit("書き出すには、手元の配信の動画ファイルを渡してください（--dry-run なら省けます）。")
     rules = rules_mod.load(args.rules)
-    vid, scenes, match = _load_scenes(args)
+    vid, scenes, match = _load_scenes(
+        args, hint="画面のスコア表示から得点の場面を拾うので、--dry-run でも手元の配信の動画ファイルを渡してください。")
     why = _unclippable(rules, vid, match)
     if why:
         raise SystemExit(why)
@@ -140,9 +141,9 @@ def cmd_cut(args) -> int:
     if not chosen:
         raise SystemExit("条件に合う場面がありません。kirinuki scenes で一覧を見てください。")
 
-    video = Path(args.video)
-    info = probe(video)
-    segs = segments(chosen, args.before, args.after, info.seconds)
+    # 動画は区間の終わりを動画の長さで切り詰めるのに使うだけ。--dry-run では省けるので、動画を用意する前に長さを確かめられる（handball-project#882）
+    video = Path(args.video) if args.video else None
+    segs = segments(chosen, args.before, args.after, probe(video).seconds if video else None)
     total = total_seconds(segs)
     if total > rules.max_clip_seconds:
         raise SystemExit(
@@ -161,18 +162,18 @@ def cmd_cut(args) -> int:
         print(f"注意: 今日は切り抜きを投稿できる期間（{rules.period_start}〜{rules.period_end}）の外です。", file=sys.stderr)
 
     print(f"{len(chosen)} 場面・{len(segs)} 区間・{total:.0f} 秒")
+    # 合計は 1 本ずつの長さを足す（別の切り抜きと重なる区間も両方で数える）。足し算をエージェントにさせない（handball-project#882）
+    print(f"同じ試合の合計: 書き出し済み {already:.0f} 秒＋この {total:.0f} 秒＝{already + total:.0f} 秒"
+          f"（上限 {rules.max_match_seconds:.0f} 秒）")
     if args.dry_run:
         for seg in segs:
             print(f"  {seg.start:.1f}〜{seg.end:.1f} 秒")
-        return 0
-    render(video, segs, out, mute=args.mute)
-    ledger.record(vid, str(out.resolve()), total)
-
-    home, away = matchdata.team_names(match) if match is not None else (args.left, args.right)
-    txt = out.with_suffix(".txt")
-    txt.write_text(caption.text(rules, vid, home, away, chosen, segs) + "\n---\n" +
-                   caption.notes(rules, total, ledger.total(vid)), encoding="utf-8")
-    print(f"書き出しました: {out}\n投稿の文: {txt}")
+    else:
+        render(video, segs, out, mute=args.mute)
+        ledger.record(vid, str(out.resolve()), total)
+        print(f"書き出しました: {out}")
+    print()
+    print(caption.post_block(rules, vid, segs))
     return 0
 
 
@@ -210,10 +211,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_scenes)
 
     sp = sub.add_parser("cut", help="選んだ場面を切ってつなぐ")
-    sp.add_argument("video", help="手元の配信の動画ファイル")
+    sp.add_argument("video", nargs="?", help="手元の配信の動画ファイル（--dry-run なら省ける。試合データの無い試合は要る）")
     source(sp)
     sp.add_argument("--scenes", help="場面の一覧（CSV）。省略すると試合データから取る")
-    sp.add_argument("--out", required=True, help="書き出す動画（.mp4）。横に投稿の文（.txt）も書く")
+    sp.add_argument("--out", required=True, help="書き出す動画（.mp4）")
     sp.add_argument("--pick", help="一覧の番号（例 1,3,5-9）")
     sp.add_argument("--team", help="チーム名の一部")
     sp.add_argument("--player", help="得点者の名前の一部")
