@@ -45,13 +45,16 @@ def test_scenes_prints_and_writes(short_match, tmp_path, capsys):
     assert out.read_text(encoding="utf-8").count("\n") == 5
 
 
-def test_cut_writes_video_and_caption(tiny_video, short_match, tmp_path):
+def test_cut_writes_video_and_shows_post_lines(tiny_video, short_match, tmp_path, capsys):
     assert _cut(tiny_video, short_match, tmp_path, "--pick", "1,3", "--before", "2", "--after", "1") == 0
     info = probe(tmp_path / "out.mp4")
     assert info.has_audio
     assert info.seconds == pytest.approx(6, abs=0.3)  # 3 秒 × 2 区間
-    txt = (tmp_path / "out.txt").read_text(encoding="utf-8")
-    assert "#ハンド日本選手権2026" in txt and f"watch?v={VIDEO_ID}&t=8s" in txt
+    out = capsys.readouterr().out
+    assert "#ハンド日本選手権2026\n切り抜き元：日本ハンドボール協会公式配信\n" in out
+    assert f"watch?v={VIDEO_ID}&t=8s" in out
+    # 投稿の文のファイルは作らない（handball-project#882）
+    assert not (tmp_path / "out.txt").exists()
     ledger = json.loads((tmp_path / "ledger.json").read_text(encoding="utf-8"))
     assert list(ledger[VIDEO_ID].values()) == [6.0]
 
@@ -65,6 +68,29 @@ def test_cut_dry_run_writes_nothing(tiny_video, short_match, tmp_path, capsys):
     assert _cut(tiny_video, short_match, tmp_path, "--half", "1", "--dry-run") == 0
     assert "4 場面" in capsys.readouterr().out
     assert not (tmp_path / "out.mp4").exists() and not (tmp_path / "ledger.json").exists()
+
+
+def test_cut_dry_run_shows_match_total(tiny_video, short_match, tmp_path, capsys):
+    # 書き出す前に、書き出し済みの分にこの 1 本を足した合計を見せる（handball-project#882）
+    (tmp_path / "ledger.json").write_text(json.dumps({VIDEO_ID: {"/elsewhere.mp4": 100}}), encoding="utf-8")
+    assert _cut(tiny_video, short_match, tmp_path, "--pick", "1", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "同じ試合の合計: 書き出し済み 100 秒＋この 13 秒＝113 秒（上限 600 秒）" in out
+    # 書き出す前にも、投稿に入れるものを見られる
+    assert "#ハンド日本選手権2026" in out and f"watch?v={VIDEO_ID}&t=2s" in out
+
+
+def test_cut_dry_run_without_video(short_match, tmp_path, capsys):
+    # 試合データのある試合は、動画を用意する前に長さを確かめられる（handball-project#882）
+    assert cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--ledger", str(tmp_path / "ledger.json"),
+                     "--out", str(tmp_path / "out.mp4"), "--pick", "1,3", "--dry-run"]) == 0
+    assert "2 場面・2 区間・26 秒" in capsys.readouterr().out
+
+
+def test_cut_needs_the_video_to_write(short_match, tmp_path):
+    with pytest.raises(SystemExit, match="--dry-run なら省けます"):
+        cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--out", str(tmp_path / "out.mp4"),
+                  "--pick", "1"])
 
 
 def test_cut_needs_a_choice(tiny_video, short_match, tmp_path):
@@ -175,6 +201,12 @@ def test_scenes_without_match_data_asks_for_the_video(no_match_data, tmp_path):
         _screen(["scenes"], tmp_path)
 
 
+def test_cut_dry_run_without_match_data_asks_for_the_video(no_match_data, tmp_path):
+    # 画面から拾う試合は、--dry-run でも動画が要る
+    with pytest.raises(SystemExit, match="--dry-run でも手元の配信の動画ファイルを渡して"):
+        _screen(["cut", "--team", "青", "--out", str(tmp_path / "out.mp4"), "--dry-run"], tmp_path)
+
+
 def test_scenes_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
     out = tmp_path / "s.csv"
     assert _screen(["scenes", "--video", str(screen_video), "--left", "赤", "--right", "青", "--out", str(out)],
@@ -189,9 +221,10 @@ def test_scenes_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
 def test_cut_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
     assert _screen(["cut", str(screen_video), "--team", "青", "--left", "赤", "--right", "青",
                     "--ledger", str(tmp_path / "ledger.json"), "--out", str(tmp_path / "out.mp4")], tmp_path) == 0
-    assert "確かめられません" in capsys.readouterr().err
-    txt = (tmp_path / "out.txt").read_text(encoding="utf-8")
-    assert "赤 vs 青" in txt and "\n青 1-1\n" in txt
+    got = capsys.readouterr()
+    assert "確かめられません" in got.err
+    # 右のチームの得点（1-1）だけを選べている
+    assert "1 場面" in got.out and (tmp_path / "out.mp4").exists()
 
 
 def test_cut_from_the_screen_has_no_scorer_or_clock(no_match_data, screen_video, tmp_path):
