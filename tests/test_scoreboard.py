@@ -1,13 +1,14 @@
 """画面のスコア表示から得点を拾う。数字の読み・得点の組み立て・動画からの通し。"""
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from kirinuki import digits, scoreboard
 from kirinuki.scoreboard import Plateau, best_chain, changes, fit, plateaus, scenes_from_reads
 
-from drawing import COMBINED, SPLIT, blank_frame, draw_score, score_video
+from drawing import COMBINED, SPLIT, blank_frame, draw_score, score_video, slant_boxes
 
 
 SCORES = [(0, 0), (1, 7), (11, 9), (23, 18), (30, 21), (16, 38)]
@@ -38,6 +39,35 @@ def test_reads_after_scaling_to_720p():
     assert SPLIT.scaled(720).read(big) == (12, 10)
 
 
+ITALIC = 0.3
+
+
+@pytest.mark.parametrize("left,right", SCORES)
+def test_reads_italic_split_boxes_after_standing_them_up(left, right):
+    img = blank_frame()
+    draw_score(img, SPLIT, left, right)
+    slant_boxes(img, SPLIT, ITALIC)
+    assert replace(SPLIT, slant=ITALIC).read(img) == (left, right)
+
+
+def test_italic_digits_are_not_read_without_the_slant():
+    # 斜体では 2 桁の列が重なり、インクの無い列で桁に割れない
+    img = blank_frame()
+    draw_score(img, SPLIT, 23, 18)
+    slant_boxes(img, SPLIT, ITALIC)
+    assert SPLIT.read(img) != (23, 18)
+
+
+def test_slant_survives_scaling_to_720p():
+    import cv2
+
+    img = blank_frame()
+    draw_score(img, SPLIT, 30, 21)
+    slant_boxes(img, SPLIT, ITALIC)
+    big = cv2.resize(img, (1280, 720), interpolation=cv2.INTER_LINEAR)
+    assert replace(SPLIT, slant=ITALIC).scaled(720).shifted(0, 0).read(big) == (30, 21)
+
+
 def test_blank_screen_reads_nothing():
     assert SPLIT.read(blank_frame()) is None and COMBINED.read(blank_frame()) is None
 
@@ -51,6 +81,7 @@ def test_registered_styles_are_well_formed():
         assert (s.left is None) == (s.right is None), s.id
         for x, y, w, h in rects:
             assert 0 <= x and 0 <= y and x + w <= s.reference_height * 16 / 9 and y + h <= s.reference_height, s.id
+        assert 0 <= s.slant < 0.5, s.id
 
 
 def _reads(*runs):

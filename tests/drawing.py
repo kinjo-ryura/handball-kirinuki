@@ -60,6 +60,19 @@ def draw_score(img, style: Style, left: int, right: int) -> None:
         draw_number(img, x + w - 6, y + (h - DIGIT_H) // 2, v)
 
 
+def slant_boxes(img, style: Style, k: float) -> None:
+    """描いた表示の箱を斜体にする（上を右へ、高さあたり `k`）。"""
+    import cv2
+
+    for rect in (style.rect, style.left, style.right):
+        if rect is None:
+            continue
+        x, y, w, h = rect
+        m = np.float32([[1, -k, k * h / 2], [0, 1, 0]])
+        img[y:y + h, x:x + w] = cv2.warpAffine(img[y:y + h, x:x + w].copy(), m, (w, h),
+                                               flags=cv2.INTER_LINEAR, borderValue=BOX)
+
+
 def blank_frame() -> np.ndarray:
     img = np.zeros((360, 640, 3), np.uint8)
     img[:] = (60, 120, 60)  # コートっぽい緑

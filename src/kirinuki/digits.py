@@ -55,6 +55,16 @@ def prepare(frame, rect: tuple[int, int, int, int], invert: bool):
     return cv2.bitwise_not(g) if invert else g
 
 
+def unslant(gray, k: float):
+    """斜体の数字を立てる（上を左へ、下を右へ。高さあたり `k` ずらす）。`prepare` の後の白地の画像に使う。
+
+    斜体では隣り合う桁の列が重なり、インクの無い列で桁に割れなくなる（2026 年 12 月の日本選手権の表示）。
+    """
+    h, w = gray.shape
+    m = np.float32([[1, k, -k * h / 2], [0, 1, 0]])
+    return cv2.warpAffine(gray, m, (w, h), flags=cv2.INTER_LINEAR, borderValue=255)
+
+
 def _sample(dig, fx, fy, rx=0.18, ry=0.11) -> float:
     h, w = dig.shape
     cx, cy = int(fx * w), int(fy * h)

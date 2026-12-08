@@ -17,7 +17,7 @@ import json
 import os
 import subprocess
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import resources
 from pathlib import Path
 
@@ -48,6 +48,7 @@ class Style:
     """スコア表示の様式。位置は高さ `reference_height` の画面での px の `[x, y, 幅, 高さ]`（手元の動画の大きさに合わせて伸ばす）。
 
     様式は `styles/` の JSON 1 つ。`invert` は明るい数字が暗い地に載る表示で true。数字は 7 セグメントの字形として読む。
+    `slant` は斜体の傾き（高さあたりの横のずれ。省略は 0）で、読む前に数字を立てる。
     足したら、その配信の動画で `kirinuki scenes --video` を回し、最後のスコアが合うことを確かめる。
     """
 
@@ -58,6 +59,7 @@ class Style:
     rect: tuple[int, int, int, int] | None = None      # 一体表示
     left: tuple[int, int, int, int] | None = None      # 分離表示の左
     right: tuple[int, int, int, int] | None = None     # 分離表示の右
+    slant: float = 0.0                                 # 斜体の傾き（0 は立った字）
 
     def scaled(self, frame_height: int) -> "Style":
         k = frame_height / self.reference_height
@@ -65,21 +67,25 @@ class Style:
         def s(r):
             return None if r is None else tuple(int(round(v * k)) for v in r)
 
-        return Style(self.id, self.title, frame_height, self.invert, s(self.rect), s(self.left), s(self.right))
+        return replace(self, reference_height=frame_height, rect=s(self.rect), left=s(self.left), right=s(self.right))
 
     def shifted(self, dx: int, dy: int) -> "Style":
         def m(r):
             return None if r is None else (r[0] + dx, r[1] + dy, r[2], r[3])
 
-        return Style(self.id, self.title, self.reference_height, self.invert, m(self.rect), m(self.left), m(self.right))
+        return replace(self, rect=m(self.rect), left=m(self.left), right=m(self.right))
+
+    def _prepare(self, frame, rect):
+        g = digits.prepare(frame, rect, self.invert)
+        return digits.unslant(g, self.slant) if g is not None and self.slant else g
 
     def read(self, frame) -> tuple[int, int] | None:
         """1 枚のフレームから (左, 右) を読む。"""
         if self.rect is not None:
-            g = digits.prepare(frame, self.rect, self.invert)
+            g = self._prepare(frame, self.rect)
             return None if g is None else digits.decode_score(g)
-        gl = digits.prepare(frame, self.left, self.invert)
-        gr = digits.prepare(frame, self.right, self.invert)
+        gl = self._prepare(frame, self.left)
+        gr = self._prepare(frame, self.right)
         if gl is None or gr is None:
             return None
         lv, rv = digits.decode_field(gl), digits.decode_field(gr)
@@ -100,6 +106,7 @@ def styles() -> list[Style]:
             rect=tuple(d["rect"]) if "rect" in d else None,
             left=tuple(d["left"]) if "left" in d else None,
             right=tuple(d["right"]) if "right" in d else None,
+            slant=float(d.get("slant", 0.0)),
         ))
     return out
 
