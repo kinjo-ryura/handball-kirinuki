@@ -222,8 +222,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--half", type=int, choices=[1, 2], help="前半 1 / 後半 2")
     sp.add_argument("--from", dest="from_time", help="試合時計 mm:ss から（後半は 30:00〜）")
     sp.add_argument("--to", dest="to_time", help="試合時計 mm:ss まで")
-    sp.add_argument("--before", type=float, default=8.0, help="得点の何秒前から（既定 8）")
-    sp.add_argument("--after", type=float, default=5.0, help="得点の何秒後まで（既定 5）")
+    # 得点の秒は、ボールがゴールラインを越えた秒から 1 秒ほどしかずれない（第78回の試合データは審判の得点の笛から決める。
+    # 画面から拾った得点も 1 秒以内）。シュートの後は短くてよい（handball-project#886）
+    sp.add_argument("--before", type=float, default=6.0, help="得点の何秒前から（既定 6）")
+    sp.add_argument("--after", type=float, default=1.0, help="得点の何秒後まで（既定 1）")
     sp.add_argument("--mute", action="store_true", help="試合の音声を消す")
     sp.add_argument("--ledger", default=str(DEFAULT_LEDGER), help=argparse.SUPPRESS)
     sp.add_argument("--dry-run", action="store_true", help="書き出さずに区間と長さだけ見る")

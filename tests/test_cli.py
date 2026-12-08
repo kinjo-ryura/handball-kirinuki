@@ -75,16 +75,16 @@ def test_cut_dry_run_shows_match_total(tiny_video, short_match, tmp_path, capsys
     (tmp_path / "ledger.json").write_text(json.dumps({VIDEO_ID: {"/elsewhere.mp4": 100}}), encoding="utf-8")
     assert _cut(tiny_video, short_match, tmp_path, "--pick", "1", "--dry-run") == 0
     out = capsys.readouterr().out
-    assert "同じ試合の合計: 書き出し済み 100 秒＋この 13 秒＝113 秒（上限 600 秒）" in out
+    assert "同じ試合の合計: 書き出し済み 100 秒＋この 7 秒＝107 秒（上限 600 秒）" in out
     # 書き出す前にも、投稿に入れるものを見られる
-    assert "#ハンド日本選手権2026" in out and f"watch?v={VIDEO_ID}&t=2s" in out
+    assert "#ハンド日本選手権2026" in out and f"watch?v={VIDEO_ID}&t=4s" in out
 
 
 def test_cut_dry_run_without_video(short_match, tmp_path, capsys):
     # 試合データのある試合は、動画を用意する前に長さを確かめられる（handball-project#882）
     assert cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--ledger", str(tmp_path / "ledger.json"),
                      "--out", str(tmp_path / "out.mp4"), "--pick", "1,3", "--dry-run"]) == 0
-    assert "2 場面・2 区間・26 秒" in capsys.readouterr().out
+    assert "2 場面・2 区間・14 秒" in capsys.readouterr().out
 
 
 def test_cut_needs_the_video_to_write(short_match, tmp_path):
