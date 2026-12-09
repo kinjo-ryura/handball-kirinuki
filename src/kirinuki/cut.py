@@ -53,20 +53,25 @@ def ffmpeg_exe() -> str:
 class Probe:
     seconds: float | None
     has_audio: bool
+    size: tuple[int, int] | None = None  # 映像の幅・高さ
 
 
 _DURATION = re.compile(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)")
+# 例 `Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(…), 1920x1080 [SAR 1:1 DAR 16:9], …`
+_SIZE = re.compile(r"Stream #\S+.*: Video:.*?[\s,](\d{2,5})x(\d{2,5})[\s,]")
 
 
 def probe(video: Path, exe: str | None = None) -> Probe:
-    """動画の長さと音声の有無を ffmpeg の表示から読む。"""
+    """動画の長さ・音声の有無・映像の大きさを ffmpeg の表示から読む（ffprobe は imageio-ffmpeg に入っていない）。"""
     res = subprocess.run([exe or ffmpeg_exe(), "-hide_banner", "-i", str(video)], capture_output=True, text=True)
     err = res.stderr
     if "No such file" in err or "Invalid data" in err:
         raise SystemExit(f"動画を開けません: {video}")
     m = _DURATION.search(err)
     seconds = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
-    return Probe(seconds=seconds, has_audio=bool(re.search(r"Stream #\S+.*: Audio:", err)))
+    s = _SIZE.search(err)
+    return Probe(seconds=seconds, has_audio=bool(re.search(r"Stream #\S+.*: Audio:", err)),
+                 size=(int(s.group(1)), int(s.group(2))) if s else None)
 
 
 def command(video: Path, segs: list[Segment], out: Path, audio: bool, exe: str) -> list[str]:

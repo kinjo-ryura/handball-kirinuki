@@ -31,9 +31,16 @@ def short_match(tmp_path):
     return path
 
 
+def _recorded(tmp_path, seconds):
+    """同じ試合からほかの切り抜きを seconds 秒書き出した記録を置く。"""
+    (tmp_path / "ledger").mkdir()
+    (tmp_path / "ledger" / f"{VIDEO_ID}.json").write_text(
+        json.dumps({VIDEO_ID: {"/elsewhere.mp4": seconds}}), encoding="utf-8")
+
+
 def _cut(tiny_video, short_match, tmp_path, *extra):
     return cli.main(["cut", str(tiny_video), "--youtube", VIDEO_ID, "--match", str(short_match),
-                     "--ledger", str(tmp_path / "ledger.json"), "--out", str(tmp_path / "out.mp4"), *extra])
+                     "--ledger", str(tmp_path / "ledger"), "--out", str(tmp_path / "out.mp4"), *extra])
 
 
 def test_scenes_prints_and_writes(short_match, tmp_path, capsys):
@@ -55,7 +62,7 @@ def test_cut_writes_video_and_shows_post_lines(tiny_video, short_match, tmp_path
     assert f"watch?v={VIDEO_ID}&t=8s" in out
     # 投稿の文のファイルは作らない（handball-project#882）
     assert not (tmp_path / "out.txt").exists()
-    ledger = json.loads((tmp_path / "ledger.json").read_text(encoding="utf-8"))
+    ledger = json.loads((tmp_path / "ledger" / f"{VIDEO_ID}.json").read_text(encoding="utf-8"))
     assert list(ledger[VIDEO_ID].values()) == [6.0]
 
 
@@ -67,12 +74,12 @@ def test_cut_mute(tiny_video, short_match, tmp_path):
 def test_cut_dry_run_writes_nothing(tiny_video, short_match, tmp_path, capsys):
     assert _cut(tiny_video, short_match, tmp_path, "--half", "1", "--dry-run") == 0
     assert "4 場面" in capsys.readouterr().out
-    assert not (tmp_path / "out.mp4").exists() and not (tmp_path / "ledger.json").exists()
+    assert not (tmp_path / "out.mp4").exists() and not (tmp_path / "ledger").exists()
 
 
 def test_cut_dry_run_shows_match_total(tiny_video, short_match, tmp_path, capsys):
     # 書き出す前に、書き出し済みの分にこの 1 本を足した合計を見せる（handball-project#882）
-    (tmp_path / "ledger.json").write_text(json.dumps({VIDEO_ID: {"/elsewhere.mp4": 100}}), encoding="utf-8")
+    _recorded(tmp_path, 100)
     assert _cut(tiny_video, short_match, tmp_path, "--pick", "1", "--dry-run") == 0
     out = capsys.readouterr().out
     assert "同じ試合の合計: 書き出し済み 100 秒＋この 7 秒＝107 秒（上限 600 秒）" in out
@@ -82,7 +89,7 @@ def test_cut_dry_run_shows_match_total(tiny_video, short_match, tmp_path, capsys
 
 def test_cut_dry_run_without_video(short_match, tmp_path, capsys):
     # 試合データのある試合は、動画を用意する前に長さを確かめられる（handball-project#882）
-    assert cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--ledger", str(tmp_path / "ledger.json"),
+    assert cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--ledger", str(tmp_path / "ledger"),
                      "--out", str(tmp_path / "out.mp4"), "--pick", "1,3", "--dry-run"]) == 0
     assert "2 場面・2 区間・14 秒" in capsys.readouterr().out
 
@@ -108,7 +115,7 @@ def test_cut_stops_over_clip_limit(tiny_video, short_match, tmp_path, monkeypatc
 
 
 def test_cut_stops_over_match_limit(tiny_video, short_match, tmp_path):
-    (tmp_path / "ledger.json").write_text(json.dumps({VIDEO_ID: {"/elsewhere.mp4": 598}}), encoding="utf-8")
+    _recorded(tmp_path, 598)
     with pytest.raises(SystemExit, match="同じ試合から書き出した合計"):
         _cut(tiny_video, short_match, tmp_path, "--pick", "1")
 
@@ -119,9 +126,33 @@ def test_cut_rejects_other_video(tiny_video, short_match, tmp_path):
                   "--pick", "1", "--out", str(tmp_path / "o.mp4")])
 
 
+def test_video_reaches_the_last_goal(tiny_video, short_match, capsys):
+    # 動画を確かめる口。前はエージェントが ffprobe（入っていない）で止まり、手で長さを測っていた（handball-project#889）
+    assert cli.main(["video", str(tiny_video), "--youtube", VIDEO_ID, "--match", str(short_match)]) == 0
+    out = capsys.readouterr().out
+    assert "長さ 0:00:40・映像 160x90・音声あり" in out
+    assert "最後の得点（配信の 0:00:32）まで入っています" in out
+
+
+def test_video_stops_short_of_the_last_goal(tiny_video, short_match, capsys):
+    m = json.loads(short_match.read_text(encoding="utf-8"))
+    m["facts"][3]["payload"]["play"]["anchor"]["videoClock"]["elapsedSeconds"] = 45  # 40 秒の動画の外
+    short_match.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(SystemExit, match="最後の得点は配信の 0:00:45 ですが、この動画は 0:00:40 しかありません"):
+        cli.main(["video", str(tiny_video), "--youtube", VIDEO_ID, "--match", str(short_match)])
+    assert "長さ 0:00:40" in capsys.readouterr().out
+
+
+def test_video_without_match_data(tiny_video, capsys, monkeypatch):
+    monkeypatch.setattr(cli.matchdata, "find_by_video", lambda vid: None)
+    assert cli.main(["video", str(tiny_video), "--youtube", VIDEO_ID]) == 0
+    got = capsys.readouterr()
+    assert "長さ 0:00:40" in got.out and "確かめられません" in got.err
+
+
 def test_ledger_forget(tiny_video, short_match, tmp_path, capsys):
     _cut(tiny_video, short_match, tmp_path, "--pick", "1")
-    led = ["ledger", "--youtube", VIDEO_ID, "--ledger", str(tmp_path / "ledger.json")]
+    led = ["ledger", "--youtube", VIDEO_ID, "--ledger", str(tmp_path / "ledger")]
     assert cli.main([*led, "--forget", str(tmp_path / "out.mp4")]) == 0
     assert "合計 0 秒" in capsys.readouterr().out
 
@@ -170,7 +201,7 @@ def test_cut_from_scenes_file_warns(tiny_video, short_match, tmp_path, capsys):
     scenes = tmp_path / "s.csv"
     cli.main(["scenes", "--youtube", VIDEO_ID, "--match", str(short_match), "--out", str(scenes)])
     assert cli.main(["cut", str(tiny_video), "--youtube", VIDEO_ID, "--scenes", str(scenes), "--pick", "1",
-                     "--ledger", str(tmp_path / "ledger.json"), "--out", str(tmp_path / "out.mp4")]) == 0
+                     "--ledger", str(tmp_path / "ledger"), "--out", str(tmp_path / "out.mp4")]) == 0
     assert "確かめられません" in capsys.readouterr().err
 
 
@@ -220,7 +251,7 @@ def test_scenes_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
 
 def test_cut_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
     assert _screen(["cut", str(screen_video), "--team", "青", "--left", "赤", "--right", "青",
-                    "--ledger", str(tmp_path / "ledger.json"), "--out", str(tmp_path / "out.mp4")], tmp_path) == 0
+                    "--ledger", str(tmp_path / "ledger"), "--out", str(tmp_path / "out.mp4")], tmp_path) == 0
     got = capsys.readouterr()
     assert "確かめられません" in got.err
     # 右のチームの得点（1-1）だけを選べている

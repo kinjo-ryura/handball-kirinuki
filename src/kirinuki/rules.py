@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from importlib import resources
@@ -69,31 +71,60 @@ class Ledger:
 
     書き出したファイルの名前ごとに長さを持つ。同じ名前で書き直すと置き換わる。
     投稿しなかった切り抜きは `forget` で外す。
+
+    試合（動画 ID）ごとに `<folder>/<動画 ID>.json` の 1 ファイル。足す・外すは、そのたびにファイルを読み直して書く。
+    全試合で 1 ファイルを持ち、読んでから書き出し（1 本約 1 分）の後に書き戻していたときは、
+    その間にほかの cut が足した記録が消えた（handball-project#889）。
     """
 
-    def __init__(self, path: Path):
-        self.path = path
-        self.data: dict[str, dict[str, float]] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self._migrate(folder.with_suffix(".json"))
 
     def total(self, video_id: str, except_output: str | None = None) -> float:
-        clips = self.data.get(video_id, {})
-        return sum(sec for name, sec in clips.items() if name != except_output)
+        return sum(sec for name, sec in self.clips(video_id).items() if name != except_output)
 
     def record(self, video_id: str, output: str, seconds: float) -> None:
-        self.data.setdefault(video_id, {})[output] = round(seconds, 1)
-        self._save()
+        clips = self.clips(video_id)
+        clips[output] = round(seconds, 1)
+        self._write(video_id, clips)
 
     def forget(self, video_id: str, output: str) -> bool:
-        clips = self.data.get(video_id, {})
+        clips = self.clips(video_id)
         if output not in clips:
             return False
         del clips[output]
-        self._save()
+        self._write(video_id, clips)
         return True
 
     def clips(self, video_id: str) -> dict[str, float]:
-        return dict(self.data.get(video_id, {}))
+        path = self._path(video_id)
+        if not path.exists():
+            return {}
+        return dict(json.loads(path.read_text(encoding="utf-8")).get(video_id, {}))
 
-    def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    def _path(self, video_id: str) -> Path:
+        return self.folder / f"{video_id}.json"
+
+    def _write(self, video_id: str, clips: dict[str, float]) -> None:
+        # 中身も動画 ID で引く。文字の大小を区別しないファイルシステム（macOS・Windows の既定）では、
+        # 大小だけ違う 2 つの動画 ID が同じファイルになるので、ほかの ID の記録を残したまま書く
+        path = self._path(video_id)
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data[video_id] = clips
+        self.folder.mkdir(parents=True, exist_ok=True)
+        # 書きかけのファイルをほかの cut に読ませない（別の名前に書いてから置き換える）
+        fd, tmp = tempfile.mkstemp(dir=self.folder, prefix=f".{video_id}.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp, path)
+
+    def _migrate(self, old: Path) -> None:
+        """全試合で 1 ファイルだった前の記録（`ledger.json`）を、試合ごとのファイルへ 1 度だけ移す。"""
+        try:
+            data: dict[str, dict[str, float]] = json.loads(old.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        for video_id, clips in data.items():
+            self._write(video_id, {**clips, **self.clips(video_id)})
+        old.unlink(missing_ok=True)  # 同時に動いたほかの cut が先に移していてもよい

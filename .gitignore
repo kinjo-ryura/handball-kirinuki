@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 .pytest_cache/
 dist/
+# 書き出した切り抜き（kirinuki-cut の既定の置き場所）
+clips/
