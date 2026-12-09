@@ -1,6 +1,12 @@
 from kirinuki import matchdata
 
-from conftest import VIDEO_ID, make_match
+from conftest import VIDEO_ID, make_match, set_whistle
+
+
+def test_goal_whistle_is_read():
+    # 笛の秒は、試合データに載っている得点だけに付く
+    scenes = matchdata.scenes_from_match(set_whistle(make_match(), 700, 701.7))
+    assert [s.whistle_seconds for s in scenes] == [None, 701.7, None, None]
 
 
 def test_goals_are_sorted_and_scored(match):

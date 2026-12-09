@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from . import caption, matchdata, rules as rules_mod, scoreboard
-from .cut import probe, render, segments, total_seconds
+from .cut import AFTER_WHISTLE_SECONDS, probe, render, segments, total_seconds
 from .scenes import Scene, format_clock, read_scenes, write_scenes
 from .select import Filter, apply
 from .youtube import video_id
@@ -150,7 +150,8 @@ def cmd_cut(args) -> int:
 
     # 動画は区間の終わりを動画の長さで切り詰めるのに使うだけ。--dry-run では省けるので、動画を用意する前に長さを確かめられる（handball-project#882）
     video = Path(args.video) if args.video else None
-    segs = segments(chosen, args.before, args.after, probe(video).seconds if video else None)
+    segs = segments(chosen, args.before, args.after, probe(video).seconds if video else None,
+                    after_whistle=args.after_whistle)
     total = total_seconds(segs)
     if total > rules.max_clip_seconds:
         raise SystemExit(
@@ -262,6 +263,10 @@ def build_parser() -> argparse.ArgumentParser:
     # 画面から拾った得点も 1 秒以内）。シュートの後は短くてよい（handball-project#886）
     sp.add_argument("--before", type=float, default=6.0, help="得点の何秒前から（既定 6）")
     sp.add_argument("--after", type=float, default=1.0, help="得点の何秒後まで（既定 1）")
+    # 得点の秒は試合ごとの補正で笛から引くので、1 本ずつは前後にずれる。笛の秒が分かる得点は、少なくとも笛の後まで流す
+    # （得点の秒が早すぎた 1 本が、ボールが入った直後で切れた・handball-project#891）
+    sp.add_argument("--after-whistle", type=float, default=AFTER_WHISTLE_SECONDS,
+                    help=f"審判の得点の笛の何秒後までは流すか（既定 {AFTER_WHISTLE_SECONDS:g}。笛の秒が分かる得点だけ）")
     sp.add_argument("--mute", action="store_true", help="試合の音声を消す")
     sp.add_argument("--ledger", default=str(DEFAULT_LEDGER), help=argparse.SUPPRESS)
     sp.add_argument("--dry-run", action="store_true", help="書き出さずに区間と長さだけ見る")

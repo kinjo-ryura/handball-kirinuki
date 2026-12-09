@@ -9,7 +9,8 @@ from pathlib import Path
 HALF_SECONDS = 30 * 60
 
 # 一覧のファイルの列。人が表計算ソフトで開いて読める順にする。
-COLUMNS = ["no", "video_seconds", "video_time", "half", "match_time", "team", "score", "scorer", "jersey", "source"]
+COLUMNS = ["no", "video_seconds", "video_time", "half", "match_time", "team", "score", "scorer", "jersey",
+           "whistle_seconds", "source"]
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,8 @@ class Scene:
     scorer: str | None = None
     jersey: int | None = None
     source: str = "match-data"  # match-data / score-display
+    # 審判が得点の笛を鳴らした動画の秒。試合データに載っている得点だけ。切り抜きを少なくとも笛まで流すのに使う
+    whistle_seconds: float | None = None
 
     @property
     def video_time(self) -> str:
@@ -66,6 +69,7 @@ def write_scenes(path: Path, scenes: list[Scene]) -> None:
                 "scorer": s.scorer or "",
                 "jersey": "" if s.jersey is None else s.jersey,
                 "source": s.source,
+                "whistle_seconds": "" if s.whistle_seconds is None else f"{s.whistle_seconds:.2f}",
             })
 
 
@@ -84,6 +88,7 @@ def read_scenes(path: Path) -> list[Scene]:
             scorer=r.get("scorer") or None,
             jersey=int(r["jersey"]) if r.get("jersey") else None,
             source=r.get("source") or "match-data",
+            whistle_seconds=float(r["whistle_seconds"]) if r.get("whistle_seconds") else None,
         ))
     return out
 

@@ -8,7 +8,7 @@ import pytest
 from kirinuki import cli
 from kirinuki.cut import probe
 
-from conftest import VIDEO_ID, make_match
+from conftest import VIDEO_ID, make_match, set_whistle
 
 
 @pytest.fixture
@@ -92,6 +92,21 @@ def test_cut_dry_run_without_video(short_match, tmp_path, capsys):
     assert cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--ledger", str(tmp_path / "ledger"),
                      "--out", str(tmp_path / "out.mp4"), "--pick", "1,3", "--dry-run"]) == 0
     assert "2 場面・2 区間・14 秒" in capsys.readouterr().out
+
+
+def test_cut_dry_run_reaches_the_whistle(short_match, tmp_path, capsys):
+    # 笛の秒がある得点は、笛の後まで流す。どれだけ流すかは --after-whistle で選べる（handball-project#891）
+    m = json.loads(short_match.read_text(encoding="utf-8"))
+    short_match.write_text(json.dumps(set_whistle(m, 10, 11.5), ensure_ascii=False), encoding="utf-8")
+
+    def dry(*extra):
+        assert cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--ledger", str(tmp_path / "ledger"),
+                         "--out", str(tmp_path / "out.mp4"), "--pick", "1", "--before", "2", "--dry-run", *extra]) == 0
+        return capsys.readouterr().out
+
+    assert "8.0〜12.5 秒" in dry()  # 既定は笛の 1 秒後まで
+    assert "8.0〜12.0 秒" in dry("--after-whistle", "0.5")
+    assert "8.0〜11.5 秒" in dry("--after-whistle", "0")
 
 
 def test_cut_needs_the_video_to_write(short_match, tmp_path):
