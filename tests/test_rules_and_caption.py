@@ -1,3 +1,4 @@
+import json
 from datetime import date
 
 import pytest
@@ -22,15 +23,47 @@ def test_unknown_rules():
 
 
 def test_ledger(tmp_path):
-    led = rules.Ledger(tmp_path / "l.json")
+    led = rules.Ledger(tmp_path / "ledger")
     led.record("vid", "/a.mp4", 100)
     led.record("vid", "/b.mp4", 50)
     led.record("vid", "/a.mp4", 120)  # 同じ名前は置き換え
     assert led.total("vid") == 170
     assert led.total("vid", except_output="/a.mp4") == 50
-    assert rules.Ledger(tmp_path / "l.json").total("vid") == 170  # ファイルに残る
+    assert rules.Ledger(tmp_path / "ledger").total("vid") == 170  # ファイルに残る
     assert led.forget("vid", "/b.mp4") and not led.forget("vid", "/b.mp4")
     assert led.total("vid") == 120 and led.total("other") == 0
+    assert [p.name for p in (tmp_path / "ledger").iterdir()] == ["vid.json"]  # 試合ごとのファイル
+
+
+def test_ledger_keeps_what_another_cut_added(tmp_path):
+    # 2 つの cut が同じ試合の記録を同時に開き、それぞれ書き出した後に足しても、両方残る（handball-project#889）
+    first, second = rules.Ledger(tmp_path / "ledger"), rules.Ledger(tmp_path / "ledger")
+    assert first.total("vid") == second.total("vid") == 0
+    first.record("vid", "/a.mp4", 100)
+    second.record("vid", "/b.mp4", 50)
+    assert rules.Ledger(tmp_path / "ledger").clips("vid") == {"/a.mp4": 100, "/b.mp4": 50}
+    first.forget("vid", "/a.mp4")
+    assert second.clips("vid") == {"/b.mp4": 50}
+
+
+def test_ledger_ids_differing_only_in_case_stay_apart(tmp_path):
+    # 文字の大小を区別しないファイルシステムでは同じファイルになるが、記録は混ざらない
+    led = rules.Ledger(tmp_path / "ledger")
+    led.record("abcdefghijk", "/a.mp4", 100)
+    led.record("ABCDEFGHIJK", "/b.mp4", 50)
+    assert led.clips("abcdefghijk") == {"/a.mp4": 100}
+    assert led.clips("ABCDEFGHIJK") == {"/b.mp4": 50}
+
+
+def test_ledger_moves_the_old_single_file(tmp_path):
+    # 全試合で 1 ファイルだった前の記録を、試合ごとのファイルへ 1 度だけ移す
+    old = tmp_path / "ledger.json"
+    old.write_text(json.dumps({"vid": {"/a.mp4": 100}, "other": {"/b.mp4": 50}}), encoding="utf-8")
+    rules.Ledger(tmp_path / "ledger").record("vid", "/c.mp4", 10)
+    assert not old.exists()
+    led = rules.Ledger(tmp_path / "ledger")
+    assert led.clips("vid") == {"/a.mp4": 100, "/c.mp4": 10}
+    assert led.clips("other") == {"/b.mp4": 50}
 
 
 @pytest.mark.parametrize("text", [

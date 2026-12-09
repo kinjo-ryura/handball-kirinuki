@@ -6,10 +6,13 @@ description: kirinuki で、試合の得点の場面の一覧を出す。配信�
 # 得点の場面の一覧を出す
 
 ```sh
-uv run kirinuki scenes --youtube '<URL か動画 ID>' --out scenes.csv
+uv run kirinuki scenes --youtube '<URL か動画 ID>'
 ```
 
 URL は引用符で囲む（`?` を含むので、zsh では囲まないと `no matches found` で止まる）。
+
+一覧はファイルに書かない（`kirinuki-cut` は試合データか画面の読みから数え直す）。一覧の秒を直して `cut --scenes` に渡すときだけ
+`--out` で書き、リポの外に置く（例 `~/.kirinuki/scenes-<動画 ID>.csv`）。リポの中に残すと、後のセッションが別の試合の一覧を読む。
 
 一覧の列は、左から番号・動画の位置・前後半と試合時計・得点の後のスコア・得点したチーム・背番号と得点者。
 

@@ -2,6 +2,7 @@
 
   kirinuki scenes --youtube URL            得点の場面の一覧を出す（試合データが無い試合は --video で画面から拾う）
   kirinuki cut 動画.mp4 --youtube URL ...   選んだ場面を切ってつなぎ、投稿に入れる決まった文を出す
+  kirinuki video 動画.mp4 --youtube URL     手元の動画の長さ・大きさ・音声と、最後の得点まで入っているかを見る
   kirinuki ledger --youtube URL            同じ試合から書き出した長さの合計を見る・外す
 """
 
@@ -13,12 +14,12 @@ from pathlib import Path
 
 from . import caption, matchdata, rules as rules_mod, scoreboard
 from .cut import probe, render, segments, total_seconds
-from .scenes import Scene, read_scenes, write_scenes
+from .scenes import Scene, format_clock, read_scenes, write_scenes
 from .select import Filter, apply
 from .youtube import video_id
 
 DEFAULT_RULES = "nihon-senshuken-2026"
-DEFAULT_LEDGER = Path.home() / ".kirinuki" / "ledger.json"
+DEFAULT_LEDGER = Path.home() / ".kirinuki" / "ledger"  # 試合ごとのファイル。前の ledger.json は最初に移す（handball-project#889）
 DEFAULT_READS = Path.home() / ".kirinuki" / "reads"
 ISSUES_URL = "https://github.com/kinjo-ryura/handball-kirinuki/issues"
 SCREEN_ONLY = "画面のスコア表示から拾った場面には、得点者と試合時計がありません。--pick か --team で選んでください。"
@@ -33,17 +34,23 @@ def _load_scenes(args, hint: str = SCREEN_HINT) -> tuple[str, list[Scene], dict 
     vid = video_id(args.youtube)
     if getattr(args, "scenes", None):
         return vid, read_scenes(Path(args.scenes)), None
+    match = _match_of(args, vid)
+    if match is not None:
+        return vid, matchdata.scenes_from_match(match), match
+    if not getattr(args, "video", None):
+        raise SystemExit(f"動画 {vid} の試合は配信されている試合データにありません。\n{hint}")
+    return vid, _from_screen(args, vid), None
+
+
+def _match_of(args, vid: str) -> dict | None:
+    """--match の試合か、配信の試合データから動画 ID で探した試合。無ければ None。"""
     if args.match:
         match = matchdata.load_match(args.match)
         if matchdata.video_id_of(match) != vid:
             raise SystemExit(f"試合 {args.match} の動画は {matchdata.video_id_of(match)} で、--youtube の {vid} と違います")
-        return vid, matchdata.scenes_from_match(match), match
+        return match
     found = matchdata.find_by_video(vid)
-    if found is not None:
-        return vid, matchdata.scenes_from_match(found[1]), found[1]
-    if not getattr(args, "video", None):
-        raise SystemExit(f"動画 {vid} の試合は配信されている試合データにありません。\n{hint}")
-    return vid, _from_screen(args, vid), None
+    return found[1] if found is not None else None
 
 
 def _from_screen(args, vid: str) -> list[Scene]:
@@ -177,6 +184,35 @@ def cmd_cut(args) -> int:
     return 0
 
 
+def cmd_video(args) -> int:
+    """渡された動画が切るのに使えるかを見る。前はエージェントが ffprobe（入っていない）で止まり、
+    src を読んで長さを測る手を書いていた（handball-project#889）。"""
+    info = probe(Path(args.video))
+    vid = video_id(args.youtube)
+    match = _match_of(args, vid)
+    length = format_clock(info.seconds) if info.seconds is not None else "不明"
+    size = f"{info.size[0]}x{info.size[1]}" if info.size else "不明"
+    print(f"長さ {length}・映像 {size}・音声{'あり' if info.has_audio else 'なし'}")
+    if match is None:
+        print("注意: 試合データの無い試合なので、最後の得点まで入っているかは確かめられません。", file=sys.stderr)
+        return 0
+    scenes = matchdata.scenes_from_match(match)
+    if not scenes or info.seconds is None:
+        why = "試合データに得点がありません" if not scenes else "動画の長さを読めません"
+        print(f"注意: {why}。最後の得点まで入っているかは確かめられません。", file=sys.stderr)
+        return 0
+    # 試合データの秒は配信の頭から数える。頭が欠けた動画は、欠けた分だけ短くなり、切る位置もずれる
+    last = scenes[-1].video_seconds
+    if info.seconds < last:
+        raise SystemExit(
+            f"最後の得点は配信の {format_clock(last)} ですが、この動画は {length} しかありません。"
+            "配信の頭か終わりが欠けています（頭が欠けると、切る位置がずれます）。"
+            "配信の頭から終わりまでそろった動画を用意してください。"
+        )
+    print(f"最後の得点（配信の {format_clock(last)}）まで入っています。")
+    return 0
+
+
 def cmd_ledger(args) -> int:
     vid = video_id(args.youtube)
     ledger = rules_mod.Ledger(Path(args.ledger))
@@ -230,6 +266,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ledger", default=str(DEFAULT_LEDGER), help=argparse.SUPPRESS)
     sp.add_argument("--dry-run", action="store_true", help="書き出さずに区間と長さだけ見る")
     sp.set_defaults(func=cmd_cut)
+
+    sp = sub.add_parser("video", help="手元の動画の長さ・大きさ・音声と、最後の得点まで入っているかを見る")
+    sp.add_argument("video", help="手元の配信の動画ファイル")
+    sp.add_argument("--youtube", required=True, help="配信の URL か動画 ID")
+    sp.add_argument("--match", help="試合データのファイルか slug（省略すると配信の試合データから動画 ID で探す）")
+    sp.set_defaults(func=cmd_video)
 
     sp = sub.add_parser("ledger", help="同じ試合から書き出した長さの合計を見る")
     sp.add_argument("--youtube", required=True, help="配信の URL か動画 ID")
