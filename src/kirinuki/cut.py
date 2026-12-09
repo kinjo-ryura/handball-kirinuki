@@ -20,12 +20,23 @@ class Segment:
         return self.end - self.start
 
 
-def segments(scenes: list[Scene], before: float, after: float, video_seconds: float | None = None) -> list[Segment]:
-    """場面ごとに [得点 − before, 得点 + after] を取り、重なる区間はつなげる。"""
+AFTER_WHISTLE_SECONDS = 1.0
+
+
+def segments(scenes: list[Scene], before: float, after: float, video_seconds: float | None = None,
+             after_whistle: float = AFTER_WHISTLE_SECONDS) -> list[Segment]:
+    """場面ごとに [得点 − before, 得点 + after] を取り、重なる区間はつなげる。
+
+    審判の得点の笛の秒が分かる場面は、終わりを「笛 + after_whistle」までは延ばす。得点の秒は試合ごとに決めた
+    補正で笛から引いた値なので、1 本ずつは前後にずれる。得点は必ず笛より前に起きるので、笛まで流せば
+    得点の秒が早すぎても、ボールが入った直後で切れない。
+    """
     raw = []
     for s in sorted(scenes, key=lambda s: s.video_seconds):
         start = max(0.0, s.video_seconds - before)
         end = s.video_seconds + after
+        if s.whistle_seconds is not None:
+            end = max(end, s.whistle_seconds + after_whistle)
         if video_seconds is not None:
             end = min(end, video_seconds)
         if end > start:

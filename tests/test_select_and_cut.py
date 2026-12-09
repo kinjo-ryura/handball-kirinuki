@@ -5,6 +5,8 @@ from kirinuki.cut import Segment, command, segments, total_seconds
 from kirinuki.scenes import Scene, read_scenes, write_scenes
 from kirinuki.select import Filter, apply, parse_pick
 
+from conftest import set_whistle
+
 
 def _scenes(match):
     return matchdata.scenes_from_match(match)
@@ -37,6 +39,21 @@ def test_segments_merge_overlaps_and_clamp():
     assert total_seconds(segs) == 10 + 19 + 11
 
 
+def test_segments_reach_the_whistle():
+    # 笛の秒が分かる場面は、得点 + after より笛 + after_whistle が遅ければそこまで流す
+    late = Scene(no=1, video_seconds=30, team="x", score="1-0", whistle_seconds=31.5)
+    early = Scene(no=2, video_seconds=60, team="x", score="2-0", whistle_seconds=60.25)
+    none = Scene(no=3, video_seconds=90, team="x", score="3-0")
+    sc = [late, early, none]
+    assert segments(sc, before=6, after=1, after_whistle=1) == [
+        Segment(24, 32.5), Segment(54, 61.25), Segment(84, 91)]
+    # 笛の鳴り始めで切る。笛が得点 + after より前なら得点 + after のまま
+    assert segments(sc, before=6, after=1, after_whistle=0) == [
+        Segment(24, 31.5), Segment(54, 61), Segment(84, 91)]
+    # 動画の終わりは越えない
+    assert segments([late], before=6, after=1, video_seconds=32, after_whistle=1) == [Segment(24, 32)]
+
+
 def test_command_with_and_without_audio(tmp_path):
     segs = [Segment(1, 3), Segment(10, 12)]
     with_audio = command(tmp_path / "in.mp4", segs, tmp_path / "out.mp4", True, "ffmpeg")
@@ -48,10 +65,13 @@ def test_command_with_and_without_audio(tmp_path):
 
 
 def test_scenes_csv_round_trip(tmp_path, match):
-    s = _scenes(match)
+    s = _scenes(set_whistle(match, 200, 201.2))
+    assert s[0].whistle_seconds == 201.2
     p = tmp_path / "scenes.csv"
     write_scenes(p, s)
     back = read_scenes(p)
     assert [(x.no, x.video_seconds, x.team, x.score, x.scorer, x.jersey, x.half) for x in back] == \
         [(x.no, x.video_seconds, x.team, x.score, x.scorer, x.jersey, x.half) for x in s]
     assert [x.match_seconds for x in back] == [int(x.match_seconds) for x in s]
+    # 一覧から切っても笛まで流せるよう、笛の秒も書いて読む
+    assert [x.whistle_seconds for x in back] == [x.whistle_seconds for x in s]

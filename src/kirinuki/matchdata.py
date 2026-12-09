@@ -130,12 +130,14 @@ def scenes_from_match(match: dict) -> list[Scene]:
         t = _video_seconds(p["play"]["anchor"])
         if t is None or p["play"].get("teamKey") not in names:
             continue
-        goals.append((t, p["play"]["teamKey"], p["play"].get("playerKey")))
+        whistle = p["play"].get("whistleVideoElapsedSeconds")
+        goals.append((t, p["play"]["teamKey"], p["play"].get("playerKey"),
+                      None if whistle is None else float(whistle)))
     goals.sort(key=lambda g: g[0])
 
     score = {"home": 0, "away": 0}
     out = []
-    for no, (t, team, player) in enumerate(goals, start=1):
+    for no, (t, team, player, whistle) in enumerate(goals, start=1):
         score[team] += 1
         name, jersey = players.get(player, (None, None)) if player else (None, None)
         clock = match_clock(t, phases, stoppages)
@@ -149,6 +151,7 @@ def scenes_from_match(match: dict) -> list[Scene]:
             scorer=name,
             jersey=jersey,
             source="match-data",
+            whistle_seconds=whistle,
         ))
     return out
 

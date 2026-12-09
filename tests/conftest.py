@@ -73,6 +73,17 @@ def make_match() -> dict:
     }
 
 
+def set_whistle(match: dict, goal_video: float, whistle: float) -> dict:
+    """動画の秒が goal_video の得点に、審判の得点の笛の秒を付ける。"""
+    for f in match["facts"]:
+        p = f["payload"]
+        if p["kind"] == "play" and p["play"]["kind"] == "goal" \
+                and p["play"]["anchor"]["videoClock"]["elapsedSeconds"] == goal_video:
+            p["play"]["whistleVideoElapsedSeconds"] = whistle
+            return match
+    raise AssertionError(f"{goal_video} 秒の得点がありません")
+
+
 @pytest.fixture
 def match() -> dict:
     return make_match()
