@@ -1,4 +1,4 @@
-"""場面の前後を切り出し、1 本の動画につなぐ（ffmpeg）。"""
+"""場面の前後を切り出し、1 本の動画につなぐ（ffmpeg）。つなぎ目は前の場面が薄くなりながら次の場面に重なる（クロスフェード）。"""
 
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ class Segment:
 
 
 AFTER_WHISTLE_SECONDS = 1.0
+# つなぎ目で前後の場面を重ねる秒。パッと切り替わると、複数の場面をつないだ切り抜きで見ている人が置いていかれる。
+# 既定では区間の終わりが得点の 1 秒後（笛の秒が分かれば笛の 1 秒後）より前にならないので、0.5 秒ならゴールの瞬間には重ならない（handball-project#895）
+FADE_SECONDS = 0.5
 
 
 def segments(scenes: list[Scene], before: float, after: float, video_seconds: float | None = None,
@@ -50,8 +53,14 @@ def segments(scenes: list[Scene], before: float, after: float, video_seconds: fl
     return merged
 
 
-def total_seconds(segs: list[Segment]) -> float:
-    return sum(s.seconds for s in segs)
+def fades(segs: list[Segment], fade: float = FADE_SECONDS) -> list[float]:
+    """つなぎ目ごとに前後の場面を重ねる秒。短い区間が前後の重なりで消えないよう、区間の半分より長くは重ねない。"""
+    return [max(0.0, min(fade, a.seconds / 2, b.seconds / 2)) for a, b in zip(segs, segs[1:])]
+
+
+def total_seconds(segs: list[Segment], fade: float = FADE_SECONDS) -> float:
+    """書き出す 1 本の長さ。つなぎ目で重ねた分だけ、区間の合計より短い。"""
+    return sum(s.seconds for s in segs) - sum(fades(segs, fade))
 
 
 def ffmpeg_exe() -> str:
@@ -65,11 +74,13 @@ class Probe:
     seconds: float | None
     has_audio: bool
     size: tuple[int, int] | None = None  # 映像の幅・高さ
+    fps: float | None = None  # 映像の 1 秒あたりのコマ数
 
 
 _DURATION = re.compile(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)")
 # 例 `Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(…), 1920x1080 [SAR 1:1 DAR 16:9], …`
 _SIZE = re.compile(r"Stream #\S+.*: Video:.*?[\s,](\d{2,5})x(\d{2,5})[\s,]")
+_FPS = re.compile(r"Stream #\S+.*: Video:.*?, (\d+(?:\.\d+)?) fps")
 
 
 def probe(video: Path, exe: str | None = None) -> Probe:
@@ -81,18 +92,48 @@ def probe(video: Path, exe: str | None = None) -> Probe:
     m = _DURATION.search(err)
     seconds = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
     s = _SIZE.search(err)
+    f = _FPS.search(err)
     return Probe(seconds=seconds, has_audio=bool(re.search(r"Stream #\S+.*: Audio:", err)),
-                 size=(int(s.group(1)), int(s.group(2))) if s else None)
+                 size=(int(s.group(1)), int(s.group(2))) if s else None, fps=float(f.group(1)) if f else None)
 
 
-def command(video: Path, segs: list[Segment], out: Path, audio: bool, exe: str) -> list[str]:
-    """区間ごとに入力を開き（-ss で頭出し）、concat フィルタで 1 本にして H.264 / AAC で書き出す。"""
+def command(inputs: list[tuple[Path, Segment]], out: Path, audio: bool, exe: str, fade: float = FADE_SECONDS,
+            size: tuple[int, int] | None = None, fps: float | None = None) -> list[str]:
+    """区間ごとに入力を開き（-ss で頭出し）、1 本にして H.264 / AAC で書き出す。
+
+    区間ごとに別の動画を渡せる（試合をまたいでつなぐとき）。そのときは `size` と `fps` で大きさとコマの速さをそろえる
+    （xfade はそろっていない映像を重ねられない）。つなぎ目は映像を xfade・音を acrossfade で `fade` 秒重ねる。
+    `fade` が 0 か区間が 1 つなら、concat でそのままつなぐ。
+    """
     cmd = [exe, "-hide_banner", "-loglevel", "error", "-y"]
-    for seg in segs:
+    for video, seg in inputs:
         cmd += ["-ss", f"{seg.start:.3f}", "-t", f"{seg.seconds:.3f}", "-i", str(video)]
-    streams = "".join(f"[{i}:v:0]" + (f"[{i}:a:0]" if audio else "") for i in range(len(segs)))
-    outs = "[v]" + ("[a]" if audio else "")
-    flt = f"{streams}concat=n={len(segs)}:v=1:a={1 if audio else 0}{outs}"
+    n = len(inputs)
+    fit = []
+    if size:
+        w, h = size
+        fit += [f"scale={w}:{h}:force_original_aspect_ratio=decrease", f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2", "setsar=1"]
+    if fps:
+        fit.append(f"fps={fps:g}")
+    flt = "".join(f"[{i}:v:0]{','.join(fit)}[f{i}];" for i in range(n)) if fit else ""
+    vin = [f"[f{i}]" if fit else f"[{i}:v:0]" for i in range(n)]
+    segs = [seg for _, seg in inputs]
+    overlaps = fades(segs, fade)
+    if n == 1 or not any(overlaps):
+        streams = "".join(vin[i] + (f"[{i}:a:0]" if audio else "") for i in range(n))
+        flt += f"{streams}concat=n={n}:v=1:a={1 if audio else 0}[v]" + ("[a]" if audio else "")
+    else:
+        # xfade の offset は、それまでにつないだ映像の頭から数える。重ねた分だけ次のつなぎ目が前に寄る
+        length, v, a, parts = segs[0].seconds, vin[0], "[0:a:0]", []
+        for k in range(1, n):
+            d, last = overlaps[k - 1], k == n - 1
+            vo, ao = ("[v]", "[a]") if last else (f"[x{k}]", f"[y{k}]")
+            parts.append(f"{v}{vin[k]}xfade=transition=fade:duration={d:.3f}:offset={length - d:.3f}{vo}")
+            if audio:
+                parts.append(f"{a}[{k}:a:0]acrossfade=d={d:.3f}{ao}")
+            length += segs[k].seconds - d
+            v, a = vo, ao
+        flt += ";".join(parts)
     cmd += ["-filter_complex", flt, "-map", "[v]"]
     if audio:
         cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "160k"]
@@ -100,11 +141,18 @@ def command(video: Path, segs: list[Segment], out: Path, audio: bool, exe: str) 
     return cmd
 
 
-def render(video: Path, segs: list[Segment], out: Path, mute: bool = False) -> None:
-    exe = ffmpeg_exe()
-    info = probe(video, exe)
-    audio = info.has_audio and not mute
+def render(inputs: list[tuple[Path, Segment]], out: Path, mute: bool = False, fade: float = FADE_SECONDS,
+           exe: str | None = None) -> None:
+    """区間ごとの動画を 1 本にして書き出す。別の動画をつなぐときは、最初の動画の大きさとコマの速さにそろえる。
+    音声の無い動画が 1 本でも混じると、切り抜き全体を無音にする。"""
+    exe = exe or ffmpeg_exe()
+    videos = list(dict.fromkeys(video for video, _ in inputs))
+    infos = [probe(video, exe) for video in videos]
+    audio = all(info.has_audio for info in infos) and not mute
+    size = fps = None
+    if len(videos) > 1:
+        size, fps = infos[0].size, infos[0].fps
     out.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(command(video, segs, out, audio, exe), capture_output=True, text=True)
+    res = subprocess.run(command(inputs, out, audio, exe, fade, size=size, fps=fps), capture_output=True, text=True)
     if res.returncode != 0:
         raise SystemExit(f"ffmpeg が失敗しました:\n{res.stderr.strip()}")
