@@ -56,14 +56,24 @@ def test_cut_writes_video_and_shows_post_lines(tiny_video, short_match, tmp_path
     assert _cut(tiny_video, short_match, tmp_path, "--pick", "1,3", "--before", "2", "--after", "1") == 0
     info = probe(tmp_path / "out.mp4")
     assert info.has_audio
-    assert info.seconds == pytest.approx(6, abs=0.3)  # 3 秒 × 2 区間
+    assert info.seconds == pytest.approx(5.5, abs=0.3)  # 3 秒 × 2 区間 − つなぎ目で重ねた 0.5 秒
     out = capsys.readouterr().out
+    assert "つなぎ目 1 か所で前後の場面を 0.5 秒ずつ重ねます" in out
     assert "#ハンド日本選手権2026\n切り抜き元：日本ハンドボール協会公式配信\n" in out
     assert f"watch?v={VIDEO_ID}&t=8s" in out
     # 投稿の文のファイルは作らない（handball-project#882）
     assert not (tmp_path / "out.txt").exists()
     ledger = json.loads((tmp_path / "ledger" / f"{VIDEO_ID}.json").read_text(encoding="utf-8"))
-    assert list(ledger[VIDEO_ID].values()) == [6.0]
+    assert list(ledger[VIDEO_ID].values()) == [5.5]  # 記録するのも書き出した 1 本の長さ
+
+
+def test_cut_without_fade(tiny_video, short_match, tmp_path, capsys):
+    # --fade 0 なら重ねずに切り替える。長さは区間の合計のまま（handball-project#895）
+    assert _cut(tiny_video, short_match, tmp_path, "--pick", "1,3", "--before", "2", "--after", "1", "--fade", "0") == 0
+    assert probe(tmp_path / "out.mp4").seconds == pytest.approx(6, abs=0.3)
+    assert "つなぎ目" not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        _cut(tiny_video, short_match, tmp_path, "--pick", "1", "--fade", "-1")
 
 
 def test_cut_mute(tiny_video, short_match, tmp_path):
@@ -90,8 +100,8 @@ def test_cut_dry_run_shows_match_total(tiny_video, short_match, tmp_path, capsys
 def test_cut_dry_run_without_video(short_match, tmp_path, capsys):
     # 試合データのある試合は、動画を用意する前に長さを確かめられる（handball-project#882）
     assert cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--ledger", str(tmp_path / "ledger"),
-                     "--out", str(tmp_path / "out.mp4"), "--pick", "1,3", "--dry-run"]) == 0
-    assert "2 場面・2 区間・14 秒" in capsys.readouterr().out
+                     "--out", str(tmp_path / "out.mp4"), "--pick", "1,3", "--before", "2.25", "--dry-run"]) == 0
+    assert "2 場面・2 区間・6 秒" in capsys.readouterr().out  # 3.25 秒 × 2 区間 − つなぎ目で重ねた 0.5 秒
 
 
 def test_cut_dry_run_reaches_the_whistle(short_match, tmp_path, capsys):

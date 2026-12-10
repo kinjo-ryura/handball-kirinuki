@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from . import caption, matchdata, rules as rules_mod, scoreboard
-from .cut import AFTER_WHISTLE_SECONDS, probe, render, segments, total_seconds
+from .cut import AFTER_WHISTLE_SECONDS, FADE_SECONDS, fades, probe, render, segments, total_seconds
 from .scenes import Scene, format_clock, read_scenes, write_scenes
 from .select import Filter, apply
 from .youtube import video_id
@@ -152,7 +152,8 @@ def cmd_cut(args) -> int:
     video = Path(args.video) if args.video else None
     segs = segments(chosen, args.before, args.after, probe(video).seconds if video else None,
                     after_whistle=args.after_whistle)
-    total = total_seconds(segs)
+    # 長さはつなぎ目で重ねた分を引いた、書き出す 1 本の長さ（handball-project#895）
+    total = total_seconds(segs, args.fade)
     if total > rules.max_clip_seconds:
         raise SystemExit(
             f"{len(chosen)} 場面で {total:.0f} 秒になり、1 本の上限 {rules.max_clip_seconds:.0f} 秒を超えます。"
@@ -170,6 +171,9 @@ def cmd_cut(args) -> int:
         print(f"注意: 今日は切り抜きを投稿できる期間（{rules.period_start}〜{rules.period_end}）の外です。", file=sys.stderr)
 
     print(f"{len(chosen)} 場面・{len(segs)} 区間・{total:.0f} 秒")
+    joins = fades(segs, args.fade)
+    if any(joins):
+        print(f"つなぎ目 {len(joins)} か所で前後の場面を {max(joins):g} 秒ずつ重ねます（--fade 0 で重ねずに切り替える）")
     # 合計は 1 本ずつの長さを足す（別の切り抜きと重なる区間も両方で数える）。足し算をエージェントにさせない（handball-project#882）
     print(f"同じ試合の合計: 書き出し済み {already:.0f} 秒＋この {total:.0f} 秒＝{already + total:.0f} 秒"
           f"（上限 {rules.max_match_seconds:.0f} 秒）")
@@ -177,7 +181,7 @@ def cmd_cut(args) -> int:
         for seg in segs:
             print(f"  {seg.start:.1f}〜{seg.end:.1f} 秒")
     else:
-        render(video, segs, out, mute=args.mute)
+        render([(video, seg) for seg in segs], out, mute=args.mute, fade=args.fade)
         ledger.record(vid, str(out.resolve()), total)
         print(f"書き出しました: {out}")
     print()
@@ -228,6 +232,13 @@ def cmd_ledger(args) -> int:
     return 0
 
 
+def _seconds(text: str) -> float:
+    value = float(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("0 以上の秒を渡してください")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="kirinuki", description="ハンドボールの試合配信から、得点の場面の切り抜きを作る")
     sub = p.add_subparsers(dest="command", required=True)
@@ -267,6 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
     # （得点の秒が早すぎた 1 本が、ボールが入った直後で切れた・handball-project#891）
     sp.add_argument("--after-whistle", type=float, default=AFTER_WHISTLE_SECONDS,
                     help=f"審判の得点の笛の何秒後までは流すか（既定 {AFTER_WHISTLE_SECONDS:g}。笛の秒が分かる得点だけ）")
+    sp.add_argument("--fade", type=_seconds, default=FADE_SECONDS,
+                    help=f"つなぎ目で前後の場面を重ねる秒（既定 {FADE_SECONDS:g}。0 で重ねずに切り替える）")
     sp.add_argument("--mute", action="store_true", help="試合の音声を消す")
     sp.add_argument("--ledger", default=str(DEFAULT_LEDGER), help=argparse.SUPPRESS)
     sp.add_argument("--dry-run", action="store_true", help="書き出さずに区間と長さだけ見る")
