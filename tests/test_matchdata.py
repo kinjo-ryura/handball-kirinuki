@@ -42,13 +42,14 @@ def test_goal_outside_phases_has_no_clock():
     assert (s.half, s.match_seconds) == (None, None)
 
 
-def test_find_by_video_looks_in_index_and_competitions():
+def test_find_by_videos_looks_in_index_and_competitions():
     other = make_match()
     other["match"]["configuration"]["video"]["source"]["externalID"] = "zzzzzzzzzzz"
     files = {
-        "matches/index.json": {"matches": [{"slug": "a", "hasVideo": True}, {"slug": "t", "hasVideo": False}]},
-        "competitions/index.json": {"competitions": [{"id": "c", "divisions": [{"id": "c-men"}]}]},
-        "competitions/c-men.json": {"matches": [{"slug": "b", "hasVideo": True}]},
+        "matches/index.json": {"matches": [{"slug": "a", "hasVideo": True}, {"slug": "t", "hasVideo": False},
+                                           {"slug": "b", "hasVideo": True}]},
+        "competitions/index.json": {"competitions": [{"id": "c", "divisions": [{"id": "c-men", "title": "男子"}]}]},
+        "competitions/c-men.json": {"matches": [{"slug": "b", "hasVideo": True, "round": "2回戦"}]},
         "matches/a.json": other,
         "matches/b.json": make_match(),
     }
@@ -58,10 +59,17 @@ def test_find_by_video_looks_in_index_and_competitions():
         seen.append(path)
         return files[path]
 
-    slug, match = matchdata.find_by_video(VIDEO_ID, fetch)
-    assert slug == "b"
+    found = matchdata.find_by_videos([VIDEO_ID, "zzzzzzzzzzz", "nonexistent"], fetch)
+    assert found[VIDEO_ID].slug == "b" and "nonexistent" not in found
+    # 投稿に出す試合の名前。注目の試合にも載る試合も、大会の一覧の部門と回戦を付ける
+    assert found[VIDEO_ID].label == "男子2回戦 ホームvsアウェイ"
+    assert found["zzzzzzzzzzz"].label == "ホームvsアウェイ"  # 大会の一覧に無い試合は回戦が分からない
     assert "matches/t.json" not in seen  # 動画の無い試合は開かない
-    assert matchdata.find_by_video("nonexistent0", fetch) is None
+    assert seen.count("matches/b.json") == 1  # 試合のファイルは何試合探しても 1 回ずつ
+
+
+def test_scenes_from_match_carry_the_video_id(match):
+    assert {s.video_id for s in matchdata.scenes_from_match(match)} == {VIDEO_ID}
 
 
 def test_load_match_from_file(match_file):

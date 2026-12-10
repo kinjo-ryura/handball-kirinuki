@@ -84,6 +84,17 @@ def set_whistle(match: dict, goal_video: float, whistle: float) -> dict:
     raise AssertionError(f"{goal_video} 秒の得点がありません")
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """配信の試合データを取りに行かない（--scenes の一覧からも試合を引くので、引く口を差し替え忘れると外へ出る）。"""
+    import urllib.request
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("テストからネットワークに出ようとしました。matchdata.find_by_videos を差し替えてください")
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+
+
 @pytest.fixture
 def match() -> dict:
     return make_match()

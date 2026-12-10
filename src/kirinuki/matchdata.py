@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -42,27 +43,43 @@ def video_id_of(match: dict) -> str | None:
     return src.get("externalID") if src.get("provider") == "youtube" else None
 
 
-def candidate_slugs(fetch: Fetch = fetch_json) -> list[str]:
-    """動画つきの試合の slug を、注目の試合と大会の一覧から集める。"""
-    slugs: list[str] = []
+@dataclass(frozen=True)
+class Found:
+    """配信の試合データで見つかった試合。"""
+
+    slug: str
+    match: dict
+    label: str  # 投稿に出す試合の名前。例「男子1回戦 富山ドリームスvs順天堂大学」（回戦は大会の一覧にある試合だけ）
+
+
+def candidates(fetch: Fetch = fetch_json) -> dict[str, str]:
+    """動画つきの試合の slug → 部門と回戦（例「男子1回戦」。無ければ空）。注目の試合と大会の一覧から集める。"""
+    out: dict[str, str] = {}
     for m in fetch("matches/index.json").get("matches", []):
         if m.get("hasVideo"):
-            slugs.append(m["slug"])
+            out.setdefault(m["slug"], "")
     for comp in fetch("competitions/index.json").get("competitions", []):
         for div in comp.get("divisions", []):
             for m in fetch(f"competitions/{div['id']}.json").get("matches", []):
                 if m.get("hasVideo"):
-                    slugs.append(m["slug"])
-    return list(dict.fromkeys(slugs))
+                    # 注目の試合にも載る試合は、大会の一覧の回戦を使う
+                    out[m["slug"]] = out.get(m["slug"]) or f"{div.get('title', '')}{m.get('round', '')}"
+    return out
 
 
-def find_by_video(video_id: str, fetch: Fetch = fetch_json) -> tuple[str, dict] | None:
-    """YouTube の動画 ID で試合を探す。見つからなければ None。"""
-    for slug in candidate_slugs(fetch):
+def find_by_videos(video_ids: list[str], fetch: Fetch = fetch_json) -> dict[str, Found]:
+    """YouTube の動画 ID で試合を探す。見つかった ID だけを返す。試合のファイルは 1 回ずつしか開かない。"""
+    wanted, out = set(video_ids), {}
+    if not wanted:
+        return out
+    for slug, stage in candidates(fetch).items():
         match = fetch(f"matches/{slug}.json")
-        if video_id_of(match) == video_id:
-            return slug, match
-    return None
+        vid = video_id_of(match)
+        if vid in wanted and vid not in out:
+            out[vid] = Found(slug, match, match_label(match, stage))
+            if len(out) == len(wanted):
+                break
+    return out
 
 
 def match_date(match: dict) -> date | None:
@@ -121,6 +138,7 @@ def scenes_from_match(match: dict) -> list[Scene]:
         for p in teams[k].get("players", [])
     }
     phases, stoppages = _phases(match), _stoppages(match)
+    vid = video_id_of(match)
 
     goals = []
     for f in match.get("facts", []):
@@ -152,9 +170,16 @@ def scenes_from_match(match: dict) -> list[Scene]:
             jersey=jersey,
             source="match-data",
             whistle_seconds=whistle,
+            video_id=vid,
         ))
     return out
 
 
 def team_names(match: dict) -> tuple[str, str]:
     return match["teams"]["home"]["name"], match["teams"]["away"]["name"]
+
+
+def match_label(match: dict, stage: str = "") -> str:
+    """投稿に出す試合の名前（「男子1回戦 AvsB」。`stage` が無ければ「AvsB」）。"""
+    home, away = team_names(match)
+    return f"{stage} {home}vs{away}" if stage else f"{home}vs{away}"
