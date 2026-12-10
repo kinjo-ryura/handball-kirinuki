@@ -3,11 +3,12 @@ import subprocess
 import pytest
 
 from kirinuki import matchdata
-from kirinuki.cut import FADE_SECONDS, Segment, command, fades, probe, render, segments, total_seconds
+from kirinuki.cut import (FADE_SECONDS, Segment, command, fades, probe, render, seconds_by_video, segments,
+                          total_seconds)
 from kirinuki.scenes import Scene, read_scenes, write_scenes
 from kirinuki.select import Filter, apply, parse_pick
 
-from conftest import set_whistle
+from conftest import VIDEO_ID, set_whistle
 
 
 def _scenes(match):
@@ -138,3 +139,23 @@ def test_scenes_csv_round_trip(tmp_path, match):
     assert [x.match_seconds for x in back] == [int(x.match_seconds) for x in s]
     # 一覧から切っても笛まで流せるよう、笛の秒も書いて読む
     assert [x.whistle_seconds for x in back] == [x.whistle_seconds for x in s]
+    # どの配信の場面かも書いて読む（試合ごとの一覧の行を集めて、試合をまたいでつなぐ）
+    assert {x.video_id for x in back} == {VIDEO_ID}
+
+
+def test_scenes_csv_takes_hand_written_rows(tmp_path):
+    # 得点でない場面も行を書き足せる。要るのは秒だけで、配信は URL で書いてもよい
+    p = tmp_path / "scenes.csv"
+    p.write_text("video_seconds,video_id\n30.5,https://youtu.be/abcdefghijk?t=3\n40,\n", encoding="utf-8")
+    back = read_scenes(p)
+    assert [(x.no, x.video_seconds, x.video_id, x.team) for x in back] == [(1, 30.5, VIDEO_ID, ""), (2, 40, None, "")]
+    p.write_text("no,team\n1,赤\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="1 行目.*video_seconds"):
+        read_scenes(p)
+
+
+def test_seconds_by_video():
+    # 同じ配信どうしのつなぎ目は重ねた分を引き、別の配信とのつなぎ目で重ねた秒は両方の試合に数える
+    plan = [("a", Segment(8, 11)), ("a", Segment(12, 15)), ("b", Segment(28, 31))]
+    assert seconds_by_video(plan, 0.5) == {"a": 5.5, "b": 3}
+    assert total_seconds([seg for _, seg in plan], 0.5) == 8

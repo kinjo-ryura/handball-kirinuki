@@ -27,6 +27,7 @@ class Rules:
     match_start: date
     match_end: date
     excluded_videos: dict[str, str] = field(default_factory=dict)  # 動画 ID → 理由
+    url_in_reply_on: list[str] = field(default_factory=list)  # 配信の URL を、投稿の本文でなく返信に入れてもよい先
 
     def in_period(self, today: date) -> bool:
         """切り抜きを投稿できる期間か。"""
@@ -59,6 +60,7 @@ def load(rule_id: str) -> Rules:
         match_start=date.fromisoformat(d["matchDates"]["start"]),
         match_end=date.fromisoformat(d["matchDates"]["end"]),
         excluded_videos=dict(d.get("excludedVideos", {})),
+        url_in_reply_on=list(d.get("urlInReplyOn", [])),
     )
 
 

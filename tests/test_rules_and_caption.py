@@ -4,7 +4,6 @@ from datetime import date
 import pytest
 
 from kirinuki import caption, rules
-from kirinuki.cut import Segment
 from kirinuki.youtube import video_id, watch_url
 
 
@@ -89,10 +88,25 @@ def test_watch_url():
 
 
 def test_post_lines_are_required_text_and_url():
-    # 投稿の文は作らず、決まりが求めるものだけを出す（handball-project#882）
+    # 投稿の文は作らず、決まりが求めるものだけを出す
     r = rules.load("nihon-senshuken-2026")
-    got = caption.post_lines(r, "abcdefghijk", [Segment(192, 205), Segment(692, 705)])
+    got = caption.post_lines(r, [caption.Source("abcdefghijk", 192, "男子1回戦 AvsB")])
     assert got == [*r.required_text, "https://www.youtube.com/watch?v=abcdefghijk&t=192s"]
+
+
+def test_post_lines_name_each_match():
+    # 試合をまたぐときは、どの URL がどの試合かを URL の前に書く（試合データに無い試合は URL だけ）
+    r = rules.load("nihon-senshuken-2026")
+    got = caption.post_lines(r, [caption.Source("abcdefghijk", 192, "男子1回戦 AvsB"),
+                                 caption.Source("zzzzzzzzzzz", 30.5, None)])
+    assert got == [*r.required_text, "男子1回戦 AvsB", "https://www.youtube.com/watch?v=abcdefghijk&t=192s",
+                   "https://www.youtube.com/watch?v=zzzzzzzzzzz&t=30s"]
+
+
+def test_post_block_says_x_may_take_the_url_in_a_reply():
+    r = rules.load("nihon-senshuken-2026")
+    head = caption.post_block(r, [caption.Source("abcdefghijk", 0)]).splitlines()[0]
+    assert head == "投稿に入れる（配信の URL が要るのは YouTube・X。X は投稿への返信に入れてもよい。ほかは省いてよい）:"
 
 
 def test_tournament_dates():

@@ -63,6 +63,21 @@ def total_seconds(segs: list[Segment], fade: float = FADE_SECONDS) -> float:
     return sum(s.seconds for s in segs) - sum(fades(segs, fade))
 
 
+def seconds_by_video(plan: list[tuple[str, Segment]], fade: float = FADE_SECONDS) -> dict[str, float]:
+    """試合をまたいでつないだ 1 本のうち、配信（動画 ID）ごとの長さ。同じ試合から書き出した合計に足す分。
+
+    同じ配信の区間どうしのつなぎ目は、1 試合だけの切り抜きと同じく重ねた分を引く。別の配信とのつなぎ目で重ねた秒は、
+    どちらの試合の映像も映っているので、両方の試合に数える（多めに数える側に倒す・handball-project#897）。
+    """
+    out: dict[str, float] = {}
+    for vid, seg in plan:
+        out[vid] = out.get(vid, 0.0) + seg.seconds
+    for (a, _), (b, _), d in zip(plan, plan[1:], fades([seg for _, seg in plan], fade)):
+        if a == b:
+            out[a] -= d
+    return out
+
+
 def ffmpeg_exe() -> str:
     import imageio_ffmpeg
 

@@ -1,5 +1,6 @@
 """コマンドを通しで回す。動画は 40 秒の試験信号なので、得点を動画の頭に寄せた試合を使う。"""
 
+import copy
 import dataclasses
 import json
 
@@ -7,6 +8,7 @@ import pytest
 
 from kirinuki import cli
 from kirinuki.cut import probe
+from kirinuki.scenes import write_scenes
 
 from conftest import VIDEO_ID, make_match, set_whistle
 
@@ -61,7 +63,7 @@ def test_cut_writes_video_and_shows_post_lines(tiny_video, short_match, tmp_path
     assert "つなぎ目 1 か所で前後の場面を 0.5 秒ずつ重ねます" in out
     assert "#ハンド日本選手権2026\n切り抜き元：日本ハンドボール協会公式配信\n" in out
     assert f"watch?v={VIDEO_ID}&t=8s" in out
-    # 投稿の文のファイルは作らない（handball-project#882）
+    # 投稿の文のファイルは作らない
     assert not (tmp_path / "out.txt").exists()
     ledger = json.loads((tmp_path / "ledger" / f"{VIDEO_ID}.json").read_text(encoding="utf-8"))
     assert list(ledger[VIDEO_ID].values()) == [5.5]  # 記録するのも書き出した 1 本の長さ
@@ -88,7 +90,7 @@ def test_cut_dry_run_writes_nothing(tiny_video, short_match, tmp_path, capsys):
 
 
 def test_cut_dry_run_shows_match_total(tiny_video, short_match, tmp_path, capsys):
-    # 書き出す前に、書き出し済みの分にこの 1 本を足した合計を見せる（handball-project#882）
+    # 書き出す前に、書き出し済みの分にこの 1 本を足した合計を見せる
     _recorded(tmp_path, 100)
     assert _cut(tiny_video, short_match, tmp_path, "--pick", "1", "--dry-run") == 0
     out = capsys.readouterr().out
@@ -98,7 +100,7 @@ def test_cut_dry_run_shows_match_total(tiny_video, short_match, tmp_path, capsys
 
 
 def test_cut_dry_run_without_video(short_match, tmp_path, capsys):
-    # 試合データのある試合は、動画を用意する前に長さを確かめられる（handball-project#882）
+    # 試合データのある試合は、動画を用意する前に長さを確かめられる
     assert cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--ledger", str(tmp_path / "ledger"),
                      "--out", str(tmp_path / "out.mp4"), "--pick", "1,3", "--before", "2.25", "--dry-run"]) == 0
     assert "2 場面・2 区間・6 秒" in capsys.readouterr().out  # 3.25 秒 × 2 区間 − つなぎ目で重ねた 0.5 秒
@@ -169,7 +171,7 @@ def test_video_stops_short_of_the_last_goal(tiny_video, short_match, capsys):
 
 
 def test_video_without_match_data(tiny_video, capsys, monkeypatch):
-    monkeypatch.setattr(cli.matchdata, "find_by_video", lambda vid: None)
+    monkeypatch.setattr(cli.matchdata, "find_by_videos", lambda vids: {})
     assert cli.main(["video", str(tiny_video), "--youtube", VIDEO_ID]) == 0
     got = capsys.readouterr()
     assert "長さ 0:00:40" in got.out and "確かめられません" in got.err
@@ -222,9 +224,10 @@ def test_cut_refuses_excluded_video(tiny_video, short_match, tmp_path, monkeypat
     assert not (tmp_path / "out.mp4").exists()
 
 
-def test_cut_from_scenes_file_warns(tiny_video, short_match, tmp_path, capsys):
+def test_cut_from_scenes_file_warns(tiny_video, short_match, tmp_path, capsys, monkeypatch):
     scenes = tmp_path / "s.csv"
     cli.main(["scenes", "--youtube", VIDEO_ID, "--match", str(short_match), "--out", str(scenes)])
+    monkeypatch.setattr(cli.matchdata, "find_by_videos", lambda vids: {})
     assert cli.main(["cut", str(tiny_video), "--youtube", VIDEO_ID, "--scenes", str(scenes), "--pick", "1",
                      "--ledger", str(tmp_path / "ledger"), "--out", str(tmp_path / "out.mp4")]) == 0
     assert "確かめられません" in capsys.readouterr().err
@@ -244,7 +247,7 @@ def screen_video(tmp_path_factory):
 def no_match_data(monkeypatch):
     from drawing import SPLIT
 
-    monkeypatch.setattr(cli.matchdata, "find_by_video", lambda vid: None)
+    monkeypatch.setattr(cli.matchdata, "find_by_videos", lambda vids: {})
     monkeypatch.setattr(cli.scoreboard, "styles", lambda: [SPLIT])
 
 
@@ -271,7 +274,7 @@ def test_scenes_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
     assert "得点者は分かりません" in got.err
     assert "1-0  赤" in got.out and "1-1  青" in got.out and "2-1  赤" in got.out
     rows = out.read_text(encoding="utf-8").splitlines()
-    assert len(rows) == 4 and all(r.endswith(",score-display") for r in rows[1:])
+    assert len(rows) == 4 and all(r.endswith(f",score-display,{VIDEO_ID}") for r in rows[1:])
 
 
 def test_cut_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
@@ -291,3 +294,123 @@ def test_cut_from_the_screen_has_no_scorer_or_clock(no_match_data, screen_video,
 def test_unknown_display_points_to_issues(no_match_data, tiny_video, tmp_path):
     with pytest.raises(SystemExit, match="handball-kirinuki/issues"):
         _screen(["scenes", "--video", str(tiny_video)], tmp_path)
+
+
+# ---- 試合をまたいでつなぐ（--scenes の一覧の行ごとに試合を書く・handball-project#897） --------------------------
+
+OTHER_ID = "-yxwvutsrqp"  # 動画 ID は - で始まることがある（--video=ID=ファイル で渡す）
+
+
+@pytest.fixture
+def two_matches(short_match, monkeypatch):
+    """1 つ目は short_match、2 つ目は同じ形で配信とチームの違う試合。配信の試合データには両方がある。"""
+    first = json.loads(short_match.read_text(encoding="utf-8"))
+    second = copy.deepcopy(first)
+    second["match"]["configuration"]["video"]["source"]["externalID"] = OTHER_ID
+    second["teams"]["home"]["name"], second["teams"]["away"]["name"] = "北", "南"
+    table = {VIDEO_ID: ("男子1回戦", first), OTHER_ID: ("男子2回戦", second)}
+
+    def find(vids):
+        return {v: cli.matchdata.Found(v, table[v][1], cli.matchdata.match_label(table[v][1], table[v][0]))
+                for v in vids if v in table}
+
+    monkeypatch.setattr(cli.matchdata, "find_by_videos", find)
+    return first, second
+
+
+def _list(tmp_path, *rows):
+    """試合ごとの一覧から行を集めた 1 つの一覧。rows は (試合, 得点の番号)。"""
+    path = tmp_path / "list.csv"
+    write_scenes(path, [cli.matchdata.scenes_from_match(m)[no - 1] for m, no in rows])
+    return path
+
+
+def _cut_list(path, tmp_path, *extra):
+    return cli.main(["cut", "--scenes", str(path), "--ledger", str(tmp_path / "ledger"),
+                     "--out", str(tmp_path / "out.mp4"), "--before", "2", "--after", "1", *extra])
+
+
+def test_cut_across_matches(two_matches, tiny_video, tmp_path, capsys):
+    first, second = two_matches
+    path = _list(tmp_path, (first, 1), (first, 2), (second, 3))  # 10・14 秒と、2 つ目の試合の 30 秒
+    assert _cut_list(path, tmp_path, f"--video={VIDEO_ID}={tiny_video}", f"--video={OTHER_ID}={tiny_video}") == 0
+    # 区間 3 秒 × 3 − つなぎ目 2 か所で重ねた 0.5 秒 × 2
+    assert probe(tmp_path / "out.mp4").seconds == pytest.approx(8, abs=0.3)
+    out = capsys.readouterr().out
+    assert "2 試合・3 場面・3 区間・8 秒" in out
+    # 投稿に入れるものは、試合ごとに名前と、その試合の最初の場面の URL
+    assert out.endswith("#ハンド日本選手権2026\n切り抜き元：日本ハンドボール協会公式配信\n"
+                        f"男子1回戦 ホームvsアウェイ\nhttps://www.youtube.com/watch?v={VIDEO_ID}&t=8s\n"
+                        f"男子2回戦 北vs南\nhttps://www.youtube.com/watch?v={OTHER_ID}&t=28s\n")
+    # 長さの記録は試合ごと。別の試合とのつなぎ目で重ねた 0.5 秒は、両方の試合に数える
+    ledger = {vid: json.loads((tmp_path / "ledger" / f"{vid}.json").read_text(encoding="utf-8"))[vid]
+              for vid in (VIDEO_ID, OTHER_ID)}
+    assert [list(c.values()) for c in ledger.values()] == [[5.5], [3]]
+
+
+def test_cut_across_matches_dry_run(two_matches, tmp_path, capsys):
+    first, second = two_matches
+    _recorded(tmp_path, 100)
+    # 試合は一覧に出てくる順につなぐ
+    assert _cut_list(_list(tmp_path, (second, 3), (first, 1)), tmp_path, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "  男子2回戦 北vs南（-yxwvutsrqp）: 書き出し済み 0 秒＋この 3 秒＝3 秒" in out
+    assert "  男子1回戦 ホームvsアウェイ（abcdefghijk）: 書き出し済み 100 秒＋この 3 秒＝103 秒" in out
+    assert out.index("北vs南（-yxwvutsrqp）  28.0〜31.0 秒") < out.index("ホームvsアウェイ（abcdefghijk）  8.0〜11.0 秒")
+
+
+def test_cut_across_matches_checks_every_match(two_matches, tmp_path, monkeypatch):
+    first, second = two_matches
+    second["match"]["date"] = "2025-12-21T00:00:00Z"
+    path = _list(tmp_path, (first, 1), (second, 3))
+    with pytest.raises(SystemExit, match="男子2回戦 北vs南（-yxwvutsrqp）: この試合（2025-12-21）は"):
+        _cut_list(path, tmp_path, "--dry-run")
+    second["match"]["date"] = first["match"]["date"]
+    real = cli.rules_mod.load
+    monkeypatch.setattr(cli.rules_mod, "load",
+                        lambda rid: dataclasses.replace(real(rid), excluded_videos={OTHER_ID: "テストの理由"}))
+    with pytest.raises(SystemExit, match="北vs南（-yxwvutsrqp）: この試合は切り抜きの対象外です（テストの理由）"):
+        _cut_list(path, tmp_path, "--dry-run")
+
+
+def test_cut_across_matches_limits_each_match(two_matches, tmp_path):
+    first, second = two_matches
+    (tmp_path / "ledger").mkdir()
+    (tmp_path / "ledger" / f"{OTHER_ID}.json").write_text(json.dumps({OTHER_ID: {"/elsewhere.mp4": 598}}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="男子2回戦 北vs南（-yxwvutsrqp）から書き出した合計が 598 秒あり"):
+        _cut_list(_list(tmp_path, (first, 1), (second, 3)), tmp_path, "--dry-run")
+
+
+def test_cut_across_matches_needs_a_video_per_match(two_matches, tiny_video, tmp_path):
+    first, second = two_matches
+    path = _list(tmp_path, (first, 1), (second, 3))
+    with pytest.raises(SystemExit, match=f"動画ファイルを渡していない試合があります（{OTHER_ID}）"):
+        _cut_list(path, tmp_path, f"--video={VIDEO_ID}={tiny_video}")
+    # どの試合の動画か分からないファイルは、試合をまたぐときは受けない
+    with pytest.raises(SystemExit, match="試合ごとに渡してください"):
+        _cut_list(path, tmp_path, str(tiny_video))
+    with pytest.raises(SystemExit, match="場面がありません"):
+        _cut_list(path, tmp_path, f"--video={VIDEO_ID}={tiny_video}", f"--video={OTHER_ID}={tiny_video}",
+                  f"--video=aaaaaaaaaaa={tiny_video}")
+    assert not (tmp_path / "out.mp4").exists()
+
+
+def test_cut_across_matches_refuses_ambiguous_pick(two_matches, tmp_path, capsys):
+    first, second = two_matches
+    path = _list(tmp_path, (first, 1), (second, 1), (second, 3))
+    with pytest.raises(SystemExit, match="番号 1 が 2 つ以上の試合にあり"):
+        _cut_list(path, tmp_path, "--pick", "1", "--dry-run")
+    assert _cut_list(path, tmp_path, "--pick", "3", "--dry-run") == 0  # 重ならない番号は選べる
+    assert "1 場面" in capsys.readouterr().out
+
+
+def test_cut_list_needs_the_match_of_each_row(two_matches, tmp_path):
+    path = tmp_path / "list.csv"
+    path.write_text("video_seconds\n10\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="どの配信の場面かが書かれていない行があります（番号 1）"):
+        _cut_list(path, tmp_path, "--dry-run")
+    # 動画 ID の無い行は --youtube の試合にする
+    assert _cut_list(path, tmp_path, "--youtube", VIDEO_ID, "--dry-run") == 0
+    first, second = two_matches
+    with pytest.raises(SystemExit, match="--youtube（abcdefghijk）と違う配信の行があります（-yxwvutsrqp）"):
+        _cut_list(_list(tmp_path, (first, 1), (second, 3)), tmp_path, "--youtube", VIDEO_ID, "--dry-run")

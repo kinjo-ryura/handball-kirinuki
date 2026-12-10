@@ -2,6 +2,7 @@
 
   kirinuki scenes --youtube URL            得点の場面の一覧を出す（試合データが無い試合は --video で画面から拾う）
   kirinuki cut 動画.mp4 --youtube URL ...   選んだ場面を切ってつなぎ、投稿に入れる決まった文を出す
+  kirinuki cut --scenes 一覧.csv --video=動画ID=動画.mp4 ...   一覧の場面を、試合をまたいで 1 本につなぐ
   kirinuki video 動画.mp4 --youtube URL     手元の動画の長さ・大きさ・音声と、最後の得点まで入っているかを見る
   kirinuki ledger --youtube URL            同じ試合から書き出した長さの合計を見る・外す
 """
@@ -10,12 +11,14 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from . import caption, matchdata, rules as rules_mod, scoreboard
-from .cut import AFTER_WHISTLE_SECONDS, FADE_SECONDS, fades, probe, render, segments, total_seconds
+from .cut import (AFTER_WHISTLE_SECONDS, FADE_SECONDS, Segment, fades, probe, render, seconds_by_video, segments,
+                  total_seconds)
 from .scenes import Scene, format_clock, read_scenes, write_scenes
-from .select import Filter, apply
+from .select import Filter, apply, parse_pick
 from .youtube import video_id
 
 DEFAULT_RULES = "nihon-senshuken-2026"
@@ -24,22 +27,22 @@ DEFAULT_READS = Path.home() / ".kirinuki" / "reads"
 ISSUES_URL = "https://github.com/kinjo-ryura/handball-kirinuki/issues"
 SCREEN_ONLY = "画面のスコア表示から拾った場面には、得点者と試合時計がありません。--pick か --team で選んでください。"
 SCREEN_HINT ="手元の動画を --video で渡すと、画面のスコア表示から得点の場面を拾います（得点者は出ません）。"
+# 動画 ID は - で始まることがあり、--video と値の間を空けると別のオプションと読まれる。= でつなぐ形だけを案内する
+VIDEO_PER_MATCH = "試合をまたぐときは、動画を --video=<動画 ID>=<ファイル> で試合ごとに渡してください。"
 
 
 def _load_scenes(args, hint: str = SCREEN_HINT) -> tuple[str, list[Scene], dict | None]:
-    """場面を取る。--scenes があればそのファイル、次に配信の試合データ、無ければ動画の画面のスコア表示。
+    """1 試合の場面を取る。配信の試合データにあればそこから、無ければ動画の画面のスコア表示。場面には動画 ID が付く。
 
     試合データから取ったときだけ 3 つ目に試合を返す（ほかは None）。
     """
     vid = video_id(args.youtube)
-    if getattr(args, "scenes", None):
-        return vid, read_scenes(Path(args.scenes)), None
     match = _match_of(args, vid)
     if match is not None:
         return vid, matchdata.scenes_from_match(match), match
     if not getattr(args, "video", None):
         raise SystemExit(f"動画 {vid} の試合は配信されている試合データにありません。\n{hint}")
-    return vid, _from_screen(args, vid), None
+    return vid, [replace(s, video_id=vid) for s in _from_screen(args, vid)], None
 
 
 def _match_of(args, vid: str) -> dict | None:
@@ -49,8 +52,8 @@ def _match_of(args, vid: str) -> dict | None:
         if matchdata.video_id_of(match) != vid:
             raise SystemExit(f"試合 {args.match} の動画は {matchdata.video_id_of(match)} で、--youtube の {vid} と違います")
         return match
-    found = matchdata.find_by_video(vid)
-    return found[1] if found is not None else None
+    found = matchdata.find_by_videos([vid]).get(vid)
+    return found.match if found is not None else None
 
 
 def _from_screen(args, vid: str) -> list[Scene]:
@@ -126,32 +129,150 @@ def _filter_of(args) -> Filter:
                   half=args.half, from_time=args.from_time, to_time=args.to_time)
 
 
+def _scenes_file(args) -> list[Scene]:
+    """--scenes の一覧を読む。行ごとの動画 ID で試合が決まる。動画 ID の無い行は --youtube の試合にする。"""
+    try:
+        rows = read_scenes(Path(args.scenes))
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    default = video_id(args.youtube) if args.youtube else None
+    if default is None:
+        lacking = [str(s.no) for s in rows if not s.video_id]
+        if lacking:
+            raise SystemExit(f"一覧に、どの配信の場面かが書かれていない行があります（番号 {', '.join(lacking)}）。"
+                             "video_id の列に動画 ID か配信の URL を書くか、--youtube で配信を渡してください。")
+        return rows
+    other = sorted({s.video_id for s in rows if s.video_id and s.video_id != default})
+    if other:
+        raise SystemExit(f"一覧に、--youtube（{default}）と違う配信の行があります（{'・'.join(other)}）。"
+                         "試合をまたぐ一覧では --youtube を省いてください。")
+    return [s if s.video_id else replace(s, video_id=default) for s in rows]
+
+
+def _lookup(args, vids: list[str]) -> dict[str, tuple[dict | None, str | None]]:
+    """動画 ID ごとの試合データと、投稿に出す試合の名前。試合データに無い試合は (None, None)。"""
+    out: dict[str, tuple[dict | None, str | None]] = {}
+    if args.match:
+        match = matchdata.load_match(args.match)
+        mvid = matchdata.video_id_of(match)
+        if mvid not in vids:
+            raise SystemExit(f"試合 {args.match} の動画は {mvid} で、切る場面の配信（{'・'.join(vids)}）にありません")
+        out[mvid] = (match, matchdata.match_label(match))
+    rest = [v for v in vids if v not in out]
+    found = matchdata.find_by_videos(rest) if rest else {}
+    for v in rest:
+        out[v] = (found[v].match, found[v].label) if v in found else (None, None)
+    return out
+
+
+def _video_args(args) -> tuple[Path | None, dict[str, Path]]:
+    """位置引数と --video の動画。`<動画 ID>=<ファイル>` は試合ごと、ファイルだけなら 1 試合の切り抜きの動画。"""
+    plain = [args.video] if args.video else []
+    by_id: dict[str, Path] = {}
+    for text in args.videos or []:
+        vid = None
+        if len(text) > 12 and text[11] == "=":
+            try:
+                vid = video_id(text[:11])
+            except ValueError:
+                pass
+        if vid is None:
+            plain.append(text)
+        elif vid in by_id:
+            raise SystemExit(f"動画 {vid} のファイルが 2 つあります。")
+        else:
+            by_id[vid] = Path(text[12:])
+    if len(plain) > 1:
+        raise SystemExit(f"どの試合の動画か分からないファイルが 2 つあります。{VIDEO_PER_MATCH}")
+    return (Path(plain[0]) if plain else None), by_id
+
+
+def _videos_for(vids: list[str], all_vids: set[str], plain: Path | None, by_id: dict[str, Path],
+                dry_run: bool) -> dict[str, Path]:
+    """切る試合ごとの動画。書き出すときは、切る試合のすべてに動画が要る。"""
+    stray = [v for v in by_id if v not in all_vids]
+    if stray:
+        raise SystemExit(f"--video の動画 ID（{'・'.join(stray)}）の場面がありません。")
+    videos = dict(by_id)
+    if plain is not None:
+        if len(vids) > 1:
+            raise SystemExit(VIDEO_PER_MATCH)
+        if vids[0] in videos and videos[vids[0]] != plain:
+            raise SystemExit(f"動画 {vids[0]} のファイルが 2 つあります。")
+        videos[vids[0]] = plain
+    missing = [v for v in vids if v not in videos]
+    if missing and not dry_run:
+        raise SystemExit(f"動画ファイルを渡していない試合があります（{'・'.join(missing)}）。{VIDEO_PER_MATCH}")
+    return videos
+
+
+def _check_pick(scenes: list[Scene], pick: str) -> None:
+    """試合をまたぐ一覧では、番号が試合ごとに 1 から振られていて重なりうる。重なる番号は選ばせない。"""
+    twice = sorted(n for n in parse_pick(pick) if len({s.video_id for s in scenes if s.no == n}) > 1)
+    if twice:
+        raise SystemExit(f"番号 {', '.join(map(str, twice))} が 2 つ以上の試合にあり、--pick ではどれか決まりません。"
+                         "一覧の no の列を振り直すか、使う行だけの一覧を渡してください。")
+
+
 def cmd_cut(args) -> int:
-    if not args.video and not args.dry_run:
+    plain, by_id = _video_args(args)
+    if plain is None and not by_id and not args.dry_run:
         raise SystemExit("書き出すには、手元の配信の動画ファイルを渡してください（--dry-run なら省けます）。")
     rules = rules_mod.load(args.rules)
-    vid, scenes, match = _load_scenes(
-        args, hint="画面のスコア表示から得点の場面を拾うので、--dry-run でも手元の配信の動画ファイルを渡してください。")
-    why = _unclippable(rules, vid, match)
-    if why:
-        raise SystemExit(why)
-    if match is None:
-        print(f"注意: 試合データの無い試合は、{rules.title}の試合かどうかを確かめられません。投稿する前に確かめてください。",
-              file=sys.stderr)
+    if args.scenes:
+        scenes, games = _scenes_file(args), None
+    elif not args.youtube:
+        raise SystemExit("配信の URL を --youtube で渡してください（場面の一覧を --scenes で渡すときは、一覧の動画 ID を使います）。")
+    else:
+        args.video = plain or by_id.get(video_id(args.youtube))  # 試合データの無い試合は、この動画の画面から拾う
+        vid, scenes, match = _load_scenes(
+            args, hint="画面のスコア表示から得点の場面を拾うので、--dry-run でも手元の配信の動画ファイルを渡してください。")
+        games = {vid: (match, None)}
+
     f = _filter_of(args)
     if scenes and all(x.source == "score-display" for x in scenes) and (
             f.player or f.jersey is not None or f.half or f.from_time or f.to_time):
         raise SystemExit(SCREEN_ONLY)
-    if f.is_empty():
+    if f.is_empty() and not args.scenes:
         raise SystemExit("場面を選んでください（--pick / --team / --player / --jersey / --half / --from / --to）。")
-    chosen = apply(scenes, f)
+    if f.pick:
+        _check_pick(scenes, f.pick)
+    # --scenes の一覧は、選び方を省くと全部の行を使う（一覧を作った側がもう選んでいる）
+    chosen = scenes if f.is_empty() else apply(scenes, f)
     if not chosen:
         raise SystemExit("条件に合う場面がありません。kirinuki scenes で一覧を見てください。")
+    # 試合は一覧に出てくる順、試合の中は秒の順につなぐ
+    vids = list(dict.fromkeys(s.video_id for s in chosen))
+    if games is None:
+        games = _lookup(args, vids)
+    multi = len(vids) > 1
 
-    # 動画は区間の終わりを動画の長さで切り詰めるのに使うだけ。--dry-run では省けるので、動画を用意する前に長さを確かめられる（handball-project#882）
-    video = Path(args.video) if args.video else None
-    segs = segments(chosen, args.before, args.after, probe(video).seconds if video else None,
-                    after_whistle=args.after_whistle)
+    def name(vid: str) -> str:
+        label = games[vid][1]
+        return f"{label}（{vid}）" if label else f"動画 {vid}"
+
+    # 対象外の試合と大会の日付は、つなぐ試合のすべてで確かめる
+    for vid in vids:
+        why = _unclippable(rules, vid, games[vid][0])
+        if why:
+            raise SystemExit(f"{name(vid)}: {why}" if multi else why)
+    unknown = [v for v in vids if games[v][0] is None]
+    if unknown:
+        which = f"（{'・'.join(unknown)}）" if multi else ""
+        print(f"注意: 試合データの無い試合{which}は、{rules.title}の試合かどうかを確かめられません。投稿する前に確かめてください。",
+              file=sys.stderr)
+
+    # 動画は区間の終わりを動画の長さで切り詰めるのに使うだけ。--dry-run では省けるので、動画を用意する前に長さを確かめられる
+    videos = _videos_for(vids, {s.video_id for s in scenes}, plain, by_id, args.dry_run)
+    plan: list[tuple[str, Segment]] = []
+    for vid in vids:
+        length = probe(videos[vid]).seconds if vid in videos else None
+        picked = [s for s in chosen if s.video_id == vid]
+        plan += [(vid, seg) for seg in segments(picked, args.before, args.after, length, after_whistle=args.after_whistle)]
+    if not plan:
+        raise SystemExit("切る区間がありません（選んだ場面が、どれも動画の長さの外です）。")
+    segs = [seg for _, seg in plan]
+    used = list(dict.fromkeys(vid for vid, _ in plan))
     # 長さはつなぎ目で重ねた分を引いた、書き出す 1 本の長さ（handball-project#895）
     total = total_seconds(segs, args.fade)
     if total > rules.max_clip_seconds:
@@ -161,31 +282,44 @@ def cmd_cut(args) -> int:
         )
     out = Path(args.out)
     ledger = rules_mod.Ledger(Path(args.ledger))
-    already = ledger.total(vid, except_output=str(out.resolve()))
-    if already + total > rules.max_match_seconds:
-        raise SystemExit(
-            f"同じ試合から書き出した合計が {already:.0f} 秒あり、この {total:.0f} 秒を足すと上限 "
-            f"{rules.max_match_seconds:.0f} 秒を超えます。投稿しなかった切り抜きは kirinuki ledger --forget で外せます。"
-        )
+    share = seconds_by_video(plan, args.fade)  # この 1 本のうち試合ごとの分。1 試合なら total と同じ
+    already = {vid: ledger.total(vid, except_output=str(out.resolve())) for vid in used}
+    for vid in used:
+        if already[vid] + share[vid] > rules.max_match_seconds:
+            raise SystemExit(
+                f"{name(vid) + 'から' if multi else '同じ試合から'}書き出した合計が {already[vid]:.0f} 秒あり、"
+                f"この {share[vid]:.0f} 秒を足すと上限 {rules.max_match_seconds:.0f} 秒を超えます。"
+                "投稿しなかった切り抜きは kirinuki ledger --forget で外せます。"
+            )
     if not rules.in_period(rules_mod.today_jst()):
         print(f"注意: 今日は切り抜きを投稿できる期間（{rules.period_start}〜{rules.period_end}）の外です。", file=sys.stderr)
 
-    print(f"{len(chosen)} 場面・{len(segs)} 区間・{total:.0f} 秒")
+    print((f"{len(used)} 試合・" if multi else "") + f"{len(chosen)} 場面・{len(segs)} 区間・{total:.0f} 秒")
     joins = fades(segs, args.fade)
     if any(joins):
         print(f"つなぎ目 {len(joins)} か所で前後の場面を {max(joins):g} 秒ずつ重ねます（--fade 0 で重ねずに切り替える）")
-    # 合計は 1 本ずつの長さを足す（別の切り抜きと重なる区間も両方で数える）。足し算をエージェントにさせない（handball-project#882）
-    print(f"同じ試合の合計: 書き出し済み {already:.0f} 秒＋この {total:.0f} 秒＝{already + total:.0f} 秒"
-          f"（上限 {rules.max_match_seconds:.0f} 秒）")
-    if args.dry_run:
-        for seg in segs:
-            print(f"  {seg.start:.1f}〜{seg.end:.1f} 秒")
+    # 合計は 1 本ずつの長さを足す（別の切り抜きと重なる区間も両方で数える）。足し算をエージェントにさせない
+    limit = f"上限 {rules.max_match_seconds:.0f} 秒"
+    if multi:
+        print(f"同じ試合の合計（{limit}。別の試合とのつなぎ目で重ねた秒は、両方の試合に数える）:")
+        for vid in used:
+            print(f"  {name(vid)}: 書き出し済み {already[vid]:.0f} 秒＋この {share[vid]:.0f} 秒＝{already[vid] + share[vid]:.0f} 秒")
     else:
-        render([(video, seg) for seg in segs], out, mute=args.mute, fade=args.fade)
-        ledger.record(vid, str(out.resolve()), total)
+        vid = used[0]
+        print(f"同じ試合の合計: 書き出し済み {already[vid]:.0f} 秒＋この {total:.0f} 秒＝{already[vid] + total:.0f} 秒（{limit}）")
+    if args.dry_run:
+        for vid, seg in plan:
+            print(f"  {name(vid) + '  ' if multi else ''}{seg.start:.1f}〜{seg.end:.1f} 秒")
+    else:
+        render([(videos[vid], seg) for vid, seg in plan], out, mute=args.mute, fade=args.fade)
+        for vid in used:
+            ledger.record(vid, str(out.resolve()), share[vid])
         print(f"書き出しました: {out}")
     print()
-    print(caption.post_block(rules, vid, segs))
+    firsts = {}
+    for vid, seg in plan:
+        firsts.setdefault(vid, seg.start)
+    print(caption.post_block(rules, [caption.Source(vid, firsts[vid], games[vid][1]) for vid in used]))
     return 0
 
 
@@ -243,8 +377,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="kirinuki", description="ハンドボールの試合配信から、得点の場面の切り抜きを作る")
     sub = p.add_subparsers(dest="command", required=True)
 
-    def source(sp):
-        sp.add_argument("--youtube", required=True, help="配信の URL か動画 ID")
+    def source(sp, youtube_help: str | None = None):
+        sp.add_argument("--youtube", required=youtube_help is None, help=youtube_help or "配信の URL か動画 ID")
         sp.add_argument("--match", help="試合データのファイルか slug（省略すると配信の試合データから動画 ID で探す）")
         sp.add_argument("--left", help="スコア表示の左のチームの名前（画面から拾うときだけ。既定「左」）")
         sp.add_argument("--right", help="スコア表示の右のチームの名前（画面から拾うときだけ。既定「右」）")
@@ -260,8 +394,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("cut", help="選んだ場面を切ってつなぐ")
     sp.add_argument("video", nargs="?", help="手元の配信の動画ファイル（--dry-run なら省ける。試合データの無い試合は要る）")
-    source(sp)
-    sp.add_argument("--scenes", help="場面の一覧（CSV）。省略すると試合データから取る")
+    source(sp, youtube_help="配信の URL か動画 ID（--scenes の一覧の行に動画 ID があれば省ける）")
+    sp.add_argument("--video", dest="videos", action="append", metavar="動画ID=ファイル",
+                    help="試合ごとの手元の配信の動画ファイル（試合をまたぐとき、試合の数だけ繰り返す）。"
+                         "動画 ID が - で始まることがあるので --video=動画ID=ファイル と = でつなぐ")
+    sp.add_argument("--scenes", help="場面の一覧（CSV）。行ごとの video_id で試合が決まり、試合をまたいでつなげる。"
+                                     "選び方を省くと全部の行を使う。省略すると試合データから取る")
     sp.add_argument("--out", required=True, help="書き出す動画（.mp4）")
     sp.add_argument("--pick", help="一覧の番号（例 1,3,5-9）")
     sp.add_argument("--team", help="チーム名の一部")

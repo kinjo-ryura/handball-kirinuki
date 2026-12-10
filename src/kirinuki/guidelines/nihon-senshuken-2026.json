@@ -8,6 +8,7 @@
     "切り抜き元：日本ハンドボール協会公式配信"
   ],
   "urlRequiredOn": ["YouTube", "X"],
+  "urlInReplyOn": ["X"],
   "matchDates": {
     "start": "2026-12-08",
     "end": "2026-12-20"
