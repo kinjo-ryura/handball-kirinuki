@@ -17,7 +17,7 @@ from pathlib import Path
 from . import caption, matchdata, rules as rules_mod, scoreboard
 from . import cards as cards_mod
 from .cut import (AFTER_WHISTLE_SECONDS, COMMENT_CHARS_PER_SECOND, FADE_SECONDS, CardOverlay, Comment, Segment,
-                  comment_is_rushed, place_cards, scene_windows,
+                  comment_is_rushed, place_cards, scene_windows, wrap,
                   comment_problem, fades, place_comments, probe, render, seconds_by_video, segments, text_width,
                   total_seconds)
 from .scenes import Scene, format_clock, read_scenes, write_scenes
@@ -218,9 +218,9 @@ def _check_pick(scenes: list[Scene], pick: str) -> None:
                          "一覧の no の列を振り直すか、使う行だけの一覧を渡してください。")
 
 
-def _comments(args, plan: list[tuple[str, Segment]], chosen: list[Scene]) -> list[Comment]:
+def _comments(args, plan: list[tuple[str, Segment]], chosen: list[Scene], narrow: set[int] | None = None) -> list[Comment]:
     """画面に載せる一言と、出す間。載せられない一言（長すぎる・出す間が無い）があれば、書き出す前に止まる。"""
-    comments = place_comments(plan, chosen, args.before, args.after, args.fade, args.after_whistle)
+    comments = place_comments(plan, chosen, args.before, args.after, args.fade, args.after_whistle, narrow)
     bad = [f"  番号 {c.no}「{c.text}」: {why}" for c in comments if (why := comment_problem(c))]
     if bad:
         raise SystemExit("載せられない一言があります（一覧の comment の列）。\n" + "\n".join(bad))
@@ -230,14 +230,16 @@ def _comments(args, plan: list[tuple[str, Segment]], chosen: list[Scene]) -> lis
 
 
 def _cards(args, plan: list[tuple[str, Segment]], chosen: list[Scene], games: dict, videos: dict[str, Path],
-           ) -> tuple[list[CardOverlay], list[str]]:
-    """重ねる選手の札と、札を出せない場面の説明。札は、配信に出たその選手の札だけを使う（別の選手の札を出さない）。
+           ) -> tuple[list[CardOverlay], list[str], set[int]]:
+    """重ねる選手の札と、札を出せない場面の説明と、札が出る（出るかもしれない）場面の番号。
+    札は、配信に出たその選手の札だけを使う（別の選手の札を出さない）。
 
     動画が手元に無い（--dry-run）試合は、前に読んだ結果が残っていなければ決められない。
     """
     cache = Path(args.card_cache)
     images: dict[int, Path] = {}   # 場面の番号 → 札の画像
     notes: list[str] = []
+    maybe: set[int] = set()        # まだ配信を読んでいなくて、札が出るかが決まらない場面
     for vid in dict.fromkeys(v for v, _ in plan):
         mine = [s for s in chosen if s.video_id == vid]
         match = games[vid][0]
@@ -248,10 +250,12 @@ def _cards(args, plan: list[tuple[str, Segment]], chosen: list[Scene], games: di
         wanted = {k for k in keys.values() if k[0] and k[1] is not None}
         if vid not in videos:
             notes.append(f"動画 {vid}: 札は書き出すときに配信の動画から読みます")
+            maybe |= {s.no for s in mine}
             continue
         if not cards_mod.has_sightings(cache, vid):
             if args.dry_run:
                 notes.append(f"動画 {vid}: 札は書き出すときに配信の動画から読みます（初回は試合 1 本で数分）")
+                maybe |= {s.no for s in mine}
                 continue
             total = probe(videos[vid]).seconds
             print("選手の札を配信の動画から読みます（初回だけ。試合 1 本で数分）。", file=sys.stderr)
@@ -274,7 +278,7 @@ def _cards(args, plan: list[tuple[str, Segment]], chosen: list[Scene], games: di
     windows = scene_windows(plan, [s for s in chosen if s.no in images and s.video_id], args.before, args.after,
                             args.fade, args.after_whistle)
     placed = place_cards([(images[s.no], start, end) for s, start, end in windows])
-    return [CardOverlay(image, start, end, width, right, bottom) for image, start, end in placed], notes
+    return [CardOverlay(image, start, end, width, right, bottom) for image, start, end in placed], notes, set(images) | maybe
 
 
 def cmd_cut(args) -> int:
@@ -343,8 +347,9 @@ def cmd_cut(args) -> int:
             f"{len(chosen)} 場面で {total:.0f} 秒になり、1 本の上限 {rules.max_clip_seconds:.0f} 秒を超えます。"
             f"場面を減らすか、--before / --after を短くしてください。"
         )
-    comments = _comments(args, plan, chosen)
-    overlays, card_notes = _cards(args, plan, chosen, games, videos) if args.cards else ([], [])
+    # 札が出る場面の一言は、札を避けて短い行に折る。札は先に決める
+    overlays, card_notes, carded = _cards(args, plan, chosen, games, videos) if args.cards else ([], [], set())
+    comments = _comments(args, plan, chosen, carded)
     out = Path(args.out)
     ledger = rules_mod.Ledger(Path(args.ledger))
     share = seconds_by_video(plan, args.fade)  # この 1 本のうち試合ごとの分。1 試合なら total と同じ
@@ -366,7 +371,7 @@ def cmd_cut(args) -> int:
     if comments:
         print(f"一言 {len(comments)} か所を、その場面の間だけ画面の左下に載せます（一覧の comment の列）")
         for c in comments:
-            print(f"  {c.start:.1f}〜{c.end:.1f} 秒: {c.text}")
+            print(f"  {c.start:.1f}〜{c.end:.1f} 秒: {' / '.join(wrap(c.text, c.width))}")
             if comment_is_rushed(c):
                 print(f"注意: 番号 {c.no} の一言は、出す間 {c.seconds:.1f} 秒に対して長めです"
                       f"（読み切れる目安は 1 秒 {COMMENT_CHARS_PER_SECOND:g} 字で、{text_width(c.text):g} 字あります）。"

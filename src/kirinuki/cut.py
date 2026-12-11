@@ -95,6 +95,9 @@ def seconds_by_video(plan: list[tuple[str, Segment]], fade: float = FADE_SECONDS
 FONT = Path(__file__).parent / "fonts" / "NotoSansJP-Bold.otf"
 # 1 行に収める長さ（全角 1 字を 1、半角を 0.5 と数える）。字の大きさは画面の高さの約 1/19 で、16:9 なら 20 字の帯が幅の 2/3
 COMMENT_MAX_WIDTH = 20.0
+# 選手の札が右下に出ている場面で、一言の 1 行に収まる字数（札の左端の手前まで）
+COMMENT_MAX_WIDTH_WITH_CARD = 16.0
+COMMENT_MAX_LINES = 2
 # 読み切れる速さの目安（字幕の慣行の「1 秒 4 文字」）。出す間がこれより短い一言は注意を出す
 COMMENT_CHARS_PER_SECOND = 4.0
 # 出す間がこれより短い一言は読めないので、書き出す前に止める
@@ -113,6 +116,7 @@ class Comment:
     start: float
     end: float
     no: int  # 一覧の番号（どの行の一言かを伝えるのに使う）
+    width: float = COMMENT_MAX_WIDTH  # 1 行に収まる字数（全角で数える）。超える一言は 2 行に折る
 
     @property
     def seconds(self) -> float:
@@ -122,6 +126,25 @@ class Comment:
 def text_width(text: str) -> float:
     """全角 1 字を 1、半角を 0.5 と数えた長さ。"""
     return sum(1.0 if unicodedata.east_asian_width(ch) in "FWA" else 0.5 for ch in text)
+
+
+def wrap(text: str, width: float) -> list[str] | None:
+    """一言を、1 行 `width` 字までの行に分ける（2 行まで）。収まらなければ None。
+
+    1 行に収まればそのまま。収まらなければ 2 行に折る。折る所は、読点・句点・空白の後を優先し、
+    その中で 2 行の長さがいちばん近い所（無ければ、長さがいちばん近い所）。
+    """
+    if text_width(text) <= width:
+        return [text]
+    best = None
+    for i in range(1, len(text)):
+        a, b = text[:i].rstrip(), text[i:].lstrip()
+        if not a or not b or text_width(a) > width or text_width(b) > width:
+            continue
+        key = (text[i - 1] not in "、。,.!?！？ 　", abs(text_width(a) - text_width(b)))
+        if best is None or key < best[0]:
+            best = (key, [a, b])
+    return best[1] if best else None
 
 
 def scene_windows(plan: list[tuple[str | None, Segment]], scenes: list[Scene], before: float, after: float,
@@ -151,19 +174,23 @@ def scene_windows(plan: list[tuple[str | None, Segment]], scenes: list[Scene], b
 
 
 def place_comments(plan: list[tuple[str | None, Segment]], scenes: list[Scene], before: float, after: float,
-                   fade: float = FADE_SECONDS, after_whistle: float = AFTER_WHISTLE_SECONDS) -> list[Comment]:
-    """一言を出す間（`scene_windows`）。"""
+                   fade: float = FADE_SECONDS, after_whistle: float = AFTER_WHISTLE_SECONDS,
+                   narrow: set[int] | None = None) -> list[Comment]:
+    """一言を出す間（`scene_windows`）。`narrow` は、選手の札が右下に出る場面の番号（その一言は 1 行を短くして札を避ける）。"""
     said = [s for s in scenes if s.comment]
-    return [Comment(s.comment, start, end, s.no)
+    return [Comment(s.comment, start, end, s.no,
+                    COMMENT_MAX_WIDTH_WITH_CARD if narrow and s.no in narrow else COMMENT_MAX_WIDTH)
             for s, start, end in scene_windows(plan, said, before, after, fade, after_whistle)]
 
 
 def comment_problem(c: Comment) -> str | None:
     """この一言を載せられない理由。載せられるなら None。"""
     if "\n" in c.text or "\r" in c.text:
-        return "改行が入っています。1 行にしてください"
-    if text_width(c.text) > COMMENT_MAX_WIDTH:
-        return f"長すぎます（全角で {text_width(c.text):g} 字。1 行に収まるのは {COMMENT_MAX_WIDTH:g} 字まで）"
+        return "改行が入っています。改行を入れずに書いてください（長い一言は 2 行に折って載せます）"
+    if wrap(c.text, c.width) is None:
+        card = "選手の札が出る場面では、" if c.width < COMMENT_MAX_WIDTH else ""
+        return (f"長すぎます（全角で {text_width(c.text):g} 字。{card}1 行 {c.width:g} 字・{COMMENT_MAX_LINES} 行までで、"
+                "切れ目によってはそれより短くても収まりません）")
     if c.seconds < COMMENT_MIN_SECONDS:
         return (f"出す間が {max(0.0, c.seconds):.1f} 秒しかありません（前後の場面と近すぎます）。"
                 "一言を外すか、前の場面の一言とまとめてください")
@@ -176,17 +203,19 @@ def comment_is_rushed(c: Comment) -> bool:
 
 
 def comment_filters(comments: list[Comment], height: int, font_name: str) -> str:
-    """一言を画面の左下に、半透明の黒い帯と白い字で 1 行ずつ出す filter。帯の左端に色の線を付け、薄く出て薄く消える。
+    """一言を画面の左下に、半透明の黒い帯と白い字で出す filter。帯の左端に色の線を付け、薄く出て薄く消える。
 
-    一言は `comment<番号>.txt` から、色の線は空白 1 字の `accent.txt` から読む（線も drawtext の帯で描く。字と同じ
-    フォントの高さになるので、フォントを替えても帯と線の高さがそろう）。場面の紹介の札として隅に置く（中央の下は
+    一言は `comment<番号>.txt` から、色の線は空白だけの `accent<行数>.txt` から読む（線も drawtext の帯で描く。字と同じ
+    フォントの高さになるので、フォントを替えても帯と線の高さがそろう）。2 行の一言は、帯の下端を 1 行のときとそろえて
+    上へ伸ばす（`text_h-line_h` が 2 行目のぶんの高さ）。場面の紹介の札として隅に置く（中央の下は
     手前の選手に重なる）。スコア表示が下にある配信（styles の bottom-bar）では、長い一言がスコア表示に重なる。
     """
     def px(n: float) -> int:  # 1080p での大きさを、書き出す映像の高さに合わせる
         return max(1, round(height * n / 1080))
 
     size, pad_v, pad_h, line, left, y = max(8, px(58)), px(22), px(44), max(2, px(10)), px(40), px(950)
-    common = f"fontfile={font_name}:expansion=none:fontsize={size}:fontcolor=white:box=1:y={y}:y_align=font"
+    common = (f"fontfile={font_name}:expansion=none:fontsize={size}:fontcolor=white:box=1"
+              f":y='{y}-(text_h-line_h)':y_align=font")
     out = []
     for i, c in enumerate(comments):
         f = min(COMMENT_FADE_SECONDS, c.seconds / 2)
@@ -195,15 +224,16 @@ def comment_filters(comments: list[Comment], height: int, font_name: str) -> str
         show += f":enable='between(t,{c.start:.3f},{c.end:.3f})'"
         out.append(f"drawtext={common}:textfile=comment{i}.txt:boxcolor=black@0.8:boxborderw={pad_v}|{pad_h}"
                    f":x={left + line + pad_h}{show}")
-        out.append(f"drawtext={common}:textfile=accent.txt:boxcolor={COMMENT_ACCENT}:boxborderw={pad_v}|0:boxw={line}"
+        lines = len(wrap(c.text, c.width) or [c.text])
+        out.append(f"drawtext={common}:textfile=accent{lines}.txt:boxcolor={COMMENT_ACCENT}:boxborderw={pad_v}|0:boxw={line}"
                    f":x={left}{show}")
     return ",".join(out)
 
 
 # ---- 選手の札（配信の画面から抜いた画像を、その選手の場面に重ねる・handball-project#903） --------------------------
 
-# 札の大きさ。配信に出ている大きさの何倍で重ねるか。元の大きさは画面の幅の 4 割を覆い、手前の選手に被る
-CARD_SCALE = 0.75
+# 札の大きさ。配信に出ている大きさの何倍で重ねるか（配信と同じ大きさ。札が出る場面の一言は、札を避けて短い行に折る）
+CARD_SCALE = 1.0
 # 同じ札の間がこれ以下しか空いていなければ、出しっぱなしにする（選手の得点集で、つなぎ目ごとに札が消えて出直すとちらつく）
 CARD_BRIDGE_SECONDS = 0.6
 
@@ -377,8 +407,9 @@ def render(inputs: list[tuple[Path, Segment]], out: Path, mute: bool = False, fa
         except OSError:
             raise SystemExit(f"フォントのファイルを開けません: {source}") from None
         for i, c in enumerate(comments):
-            (work / f"comment{i}.txt").write_text(c.text, encoding="utf-8")
-        (work / "accent.txt").write_text(" ", encoding="utf-8")
+            (work / f"comment{i}.txt").write_text("\n".join(wrap(c.text, c.width) or [c.text]), encoding="utf-8")
+        for n in range(1, COMMENT_MAX_LINES + 1):
+            (work / f"accent{n}.txt").write_text("\n".join([" "] * n), encoding="utf-8")
         text = comment_filters(comments, frame[1], font_name)
         resolved = [(video.resolve(), seg) for video, seg in inputs]
         _run(command(resolved, out.resolve(), audio, exe, fade, size=size, fps=fps, text=text, cards=cards, frame=frame),

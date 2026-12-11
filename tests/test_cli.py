@@ -446,8 +446,8 @@ def test_cut_without_comments_says_nothing_about_them(two_matches, tmp_path, cap
 
 def test_cut_stops_on_a_comment_that_does_not_fit(two_matches, tmp_path, capsys):
     first, _ = two_matches
-    with pytest.raises(SystemExit, match="番号 1「" + "あ" * 21 + "」: 長すぎます"):
-        _cut_list(_said(tmp_path, first, (1, "あ" * 21)), tmp_path, "--dry-run")
+    with pytest.raises(SystemExit, match="番号 1「" + "あ" * 41 + "」: 長すぎます"):
+        _cut_list(_said(tmp_path, first, (1, "あ" * 41)), tmp_path, "--dry-run")
     # 読み切れる目安より長い一言は、止めずに注意だけ出す
     assert _cut_list(_said(tmp_path, first, (1, "あ" * 20)), tmp_path, "--dry-run") == 0
     assert "注意: 番号 1 の一言は、出す間 3.0 秒に対して長め" in capsys.readouterr().err

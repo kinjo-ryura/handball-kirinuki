@@ -225,10 +225,10 @@ def test_command_overlays_cards_after_joining_and_before_comments(tmp_path):
     at = cmd.index(str(tmp_path / "c.png"))
     assert cmd[at - 3:at] == ["-loop", "1", "-i"]
     flt = cmd[cmd.index("-filter_complex") + 1]
-    assert "[2:v]format=rgba,scale=616:-1,fade=in:st=0.000:d=0.200:alpha=1,fade=out:st=2.800:d=0.200:alpha=1[c0]" in flt
+    assert "[2:v]format=rgba,scale=820:-1,fade=in:st=0.000:d=0.200:alpha=1,fade=out:st=2.800:d=0.200:alpha=1[c0]" in flt
     assert "[j][c0]overlay=x=1880-w*0.9500:y=1056-h*0.9700:shortest=1:enable='between(t,0.000,3.000)'[c]" in flt
     assert flt.endswith("[c]drawtext=x[v]")
-    assert card_filters([card], (1280, 720), 1, "[j]", "[v]").startswith("[1:v]format=rgba,scale=410:-1")
+    assert card_filters([card], (1280, 720), 1, "[j]", "[v]").startswith("[1:v]format=rgba,scale=546:-1")
 
 
 def test_render_overlays_the_card_only_in_its_time(tiny_video, tmp_path):

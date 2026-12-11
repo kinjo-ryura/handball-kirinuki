@@ -4,7 +4,7 @@ import pytest
 
 from kirinuki import matchdata
 from kirinuki.cut import (FADE_SECONDS, FONT, Comment, Segment, command, comment_filters, comment_is_rushed,
-                          comment_problem, fades, place_comments, probe, render, seconds_by_video, segments, text_width,
+                          COMMENT_MAX_WIDTH_WITH_CARD, comment_problem, fades, place_comments, wrap, probe, render, seconds_by_video, segments, text_width,
                           total_seconds)
 from kirinuki.scenes import Scene, read_scenes, write_scenes
 from kirinuki.select import Filter, apply, parse_pick
@@ -210,10 +210,45 @@ def test_comments_follow_the_match_of_each_segment():
         [("試合 b", 0, 6.5), ("試合 a", 7, 13.5)]
 
 
+def test_long_comments_wrap_into_two_lines():
+    assert wrap("キーパーの逆を突く", 20) == ["キーパーの逆を突く"]
+    # 読点の後で折る（長さが近い所より優先）
+    assert wrap("左45度から、ノーステップで打ち抜く", 16) == ["左45度から、", "ノーステップで打ち抜く"]
+    # 切れ目が無ければ、2 行の長さが近い所
+    assert wrap("あ" * 21, 20) == ["あ" * 10, "あ" * 11] or wrap("あ" * 21, 20) == ["あ" * 11, "あ" * 10]
+    assert wrap("速攻 3 本目", 3) == ["速攻", "3 本目"]
+    assert wrap("あ" * 41, 20) is None
+
+
+def test_comments_are_narrow_only_where_a_card_shows():
+    scenes = [_scene(1, 10, "一言"), _scene(2, 30, "一言")]
+    plan = [("a", Segment(4, 11)), ("a", Segment(24, 31))]
+    got = place_comments(plan, scenes, 6, 1, narrow={2})
+    assert [c.width for c in got] == [20, 16]
+
+
+def test_command_writes_two_line_comments(tiny_video, tmp_path):
+    render([(tiny_video, Segment(1, 4))], tmp_path / "one.mp4", comments=[Comment("あ" * 10, 0, 2, 1)])
+    render([(tiny_video, Segment(1, 4))], tmp_path / "two.mp4", comments=[Comment("あ" * 10, 0, 2, 1, 6.0)])
+    plain = tmp_path / "plain.mp4"
+    render([(tiny_video, Segment(1, 4))], plain)
+
+    def rows(name):   # 帯のある行
+        return (abs(_frame(tmp_path / name, 1) - _frame(plain, 1)).max(axis=2) > 60).any(axis=1).nonzero()[0]
+
+    one, two = rows("one.mp4"), rows("two.mp4")
+    assert abs(int(one.max()) - int(two.max())) <= 1          # 下端はそろう
+    assert len(two) > len(one) * 1.4                           # 2 行ぶん上へ伸びる
+
+
 def test_comment_problems():
     assert text_width("ナイスシュート") == 7 and text_width("7m") == 1 and text_width("左45度") == 3
     assert comment_problem(Comment("あ" * 20, 0, 7, 1)) is None
-    assert "長すぎます" in comment_problem(Comment("あ" * 21, 0, 7, 1))
+    assert comment_problem(Comment("あ" * 40, 0, 7, 1)) is None   # 2 行に折る
+    assert "長すぎます" in comment_problem(Comment("あ" * 41, 0, 7, 1))
+    # 選手の札が出る場面は、札を避けて 1 行が短い
+    assert comment_problem(Comment("あ" * 32, 0, 7, 1, COMMENT_MAX_WIDTH_WITH_CARD)) is None
+    assert "選手の札が出る場面では、1 行 16 字・2 行まで" in comment_problem(Comment("あ" * 33, 0, 7, 1, COMMENT_MAX_WIDTH_WITH_CARD))
     assert "改行" in comment_problem(Comment("一行目\n二行目", 0, 7, 1))
     assert "出す間が 0.5 秒" in comment_problem(Comment("短い", 3, 3.5, 1))
     # 1 秒 4 字より速く読ませる一言は、止めずに注意だけ
@@ -223,15 +258,15 @@ def test_comment_problems():
 def test_command_draws_comments_after_joining(tmp_path):
     # 一言は、つないだ後の映像に載せる。filter にはパスも一言も書かない（ファイルで渡す）
     text = comment_filters([Comment("一つ目: 100%", 0, 1.5, 1), Comment("二つ目", 2, 4.5, 2)], 1080, "font.otf")
-    common = "drawtext=fontfile=font.otf:expansion=none:fontsize=58:fontcolor=white:box=1:y=950:y_align=font"
+    common = "drawtext=fontfile=font.otf:expansion=none:fontsize=58:fontcolor=white:box=1:y='950-(text_h-line_h)':y_align=font"
     # 左下の半透明の帯と、その左端の色の線。0.2 秒で薄く出て、薄く消える
     show = [":alpha='if(lt(t,0.200),(t-0.000)/0.200,if(gt(t,1.300),(1.500-t)/0.200,1))':enable='between(t,0.000,1.500)'",
             ":alpha='if(lt(t,2.200),(t-2.000)/0.200,if(gt(t,4.300),(4.500-t)/0.200,1))':enable='between(t,2.000,4.500)'"]
     assert text.split(",drawtext=") == [x.removeprefix("drawtext=") if n else x for n, x in enumerate([
         f"{common}:textfile=comment0.txt:boxcolor=black@0.8:boxborderw=22|44:x=94{show[0]}",
-        f"{common}:textfile=accent.txt:boxcolor=0xFFD400:boxborderw=22|0:boxw=10:x=40{show[0]}",
+        f"{common}:textfile=accent1.txt:boxcolor=0xFFD400:boxborderw=22|0:boxw=10:x=40{show[0]}",
         f"{common}:textfile=comment1.txt:boxcolor=black@0.8:boxborderw=22|44:x=94{show[1]}",
-        f"{common}:textfile=accent.txt:boxcolor=0xFFD400:boxborderw=22|0:boxw=10:x=40{show[1]}",
+        f"{common}:textfile=accent1.txt:boxcolor=0xFFD400:boxborderw=22|0:boxw=10:x=40{show[1]}",
     ])]
     # 映像の高さに合わせて、字と帯の大きさを変える
     assert ":fontsize=39:" in comment_filters([Comment("一言", 0, 2, 1)], 720, "font.otf")
