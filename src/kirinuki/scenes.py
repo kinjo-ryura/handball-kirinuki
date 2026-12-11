@@ -16,7 +16,7 @@ HALF_SECONDS = 30 * 60
 
 # 一覧のファイルの列。人が表計算ソフトで開いて読める順にする。
 COLUMNS = ["no", "video_seconds", "video_time", "half", "match_time", "team", "score", "scorer", "jersey",
-           "whistle_seconds", "source", "video_id"]
+           "whistle_seconds", "source", "video_id", "comment"]
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ class Scene:
     # 審判が得点の笛を鳴らした動画の秒。試合データに載っている得点だけ。切り抜きを少なくとも笛まで流すのに使う
     whistle_seconds: float | None = None
     video_id: str | None = None  # どの配信の場面か（YouTube の動画 ID）
+    comment: str | None = None  # その場面の間、画面に載せる一言（一覧に人が書く。handball-project#903）
 
     @property
     def video_time(self) -> str:
@@ -78,6 +79,7 @@ def write_scenes(path: Path, scenes: list[Scene]) -> None:
                 "source": s.source,
                 "whistle_seconds": "" if s.whistle_seconds is None else f"{s.whistle_seconds:.2f}",
                 "video_id": s.video_id or "",
+                "comment": s.comment or "",
             })
 
 
@@ -113,6 +115,7 @@ def _row(r: dict, i: int) -> Scene:
         source=r.get("source") or "match-data",
         whistle_seconds=float(r["whistle_seconds"]) if r.get("whistle_seconds") else None,
         video_id=video_id(vid) if vid else None,
+        comment=(r.get("comment") or "").strip() or None,
     )
 
 

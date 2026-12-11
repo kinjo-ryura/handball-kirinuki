@@ -1,9 +1,13 @@
-"""場面の前後を切り出し、1 本の動画につなぐ（ffmpeg）。つなぎ目は前の場面が薄くなりながら次の場面に重なる（クロスフェード）。"""
+"""場面の前後を切り出し、1 本の動画につなぐ（ffmpeg）。つなぎ目は前の場面が薄くなりながら次の場面に重なる（クロスフェード）。
+場面ごとの一言を、その場面の間だけ画面に載せる。"""
 
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
+import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +30,17 @@ AFTER_WHISTLE_SECONDS = 1.0
 FADE_SECONDS = 0.5
 
 
+def span(scene: Scene, before: float, after: float, video_seconds: float | None = None,
+         after_whistle: float = AFTER_WHISTLE_SECONDS) -> Segment:
+    """1 つの場面の区間（ほかの場面とつなげる前）。"""
+    end = scene.video_seconds + after
+    if scene.whistle_seconds is not None:
+        end = max(end, scene.whistle_seconds + after_whistle)
+    if video_seconds is not None:
+        end = min(end, video_seconds)
+    return Segment(max(0.0, scene.video_seconds - before), end)
+
+
 def segments(scenes: list[Scene], before: float, after: float, video_seconds: float | None = None,
              after_whistle: float = AFTER_WHISTLE_SECONDS) -> list[Segment]:
     """場面ごとに [得点 − before, 得点 + after] を取り、重なる区間はつなげる。
@@ -36,14 +51,9 @@ def segments(scenes: list[Scene], before: float, after: float, video_seconds: fl
     """
     raw = []
     for s in sorted(scenes, key=lambda s: s.video_seconds):
-        start = max(0.0, s.video_seconds - before)
-        end = s.video_seconds + after
-        if s.whistle_seconds is not None:
-            end = max(end, s.whistle_seconds + after_whistle)
-        if video_seconds is not None:
-            end = min(end, video_seconds)
-        if end > start:
-            raw.append(Segment(start, end))
+        seg = span(s, before, after, video_seconds, after_whistle)
+        if seg.end > seg.start:
+            raw.append(seg)
     merged: list[Segment] = []
     for seg in raw:
         if merged and seg.start <= merged[-1].end:
@@ -76,6 +86,94 @@ def seconds_by_video(plan: list[tuple[str, Segment]], fade: float = FADE_SECONDS
         if a == b:
             out[a] -= d
     return out
+
+
+# ---- 場面ごとの一言（一覧の comment の列・handball-project#903） ----------------------------------------------
+
+# 同梱のフォント（Noto Sans JP Bold・SIL OFL 1.1。ライセンス文は同じ場所の OFL.txt）。同梱の ffmpeg は日本語のフォントを
+# 名前で探せないので、ファイルを直に渡す。OS のフォントに頼らないので、どこで書き出しても同じ見た目と字の幅になる
+FONT = Path(__file__).parent / "fonts" / "NotoSansJP-Bold.otf"
+# 1 行に収める長さ（全角 1 字を 1、半角を 0.5 と数える）。字の大きさは画面の高さの 1/17 で、16:9 なら 20 字が幅の 2/3
+COMMENT_MAX_WIDTH = 20.0
+# 読み切れる速さの目安（字幕の慣行の「1 秒 4 文字」）。出す間がこれより短い一言は注意を出す
+COMMENT_CHARS_PER_SECOND = 4.0
+# 出す間がこれより短い一言は読めないので、書き出す前に止める
+COMMENT_MIN_SECONDS = 1.0
+
+
+@dataclass(frozen=True)
+class Comment:
+    """画面に載せる一言。`start`・`end` は書き出す 1 本の頭からの秒。"""
+
+    text: str
+    start: float
+    end: float
+    no: int  # 一覧の番号（どの行の一言かを伝えるのに使う）
+
+    @property
+    def seconds(self) -> float:
+        return self.end - self.start
+
+
+def text_width(text: str) -> float:
+    """全角 1 字を 1、半角を 0.5 と数えた長さ。"""
+    return sum(1.0 if unicodedata.east_asian_width(ch) in "FWA" else 0.5 for ch in text)
+
+
+def place_comments(plan: list[tuple[str | None, Segment]], scenes: list[Scene], before: float, after: float,
+                   fade: float = FADE_SECONDS, after_whistle: float = AFTER_WHISTLE_SECONDS) -> list[Comment]:
+    """一言を出す間を、書き出す 1 本の頭からの秒で決める。`plan` は書き出す順の（動画 ID, 区間）。
+
+    一言は、その場面の区間の頭から終わり（得点の後）まで出す。つなぎ目で前後の場面が重なっている間は出さない
+    （2 つの場面が映っていて、どちらの一言か分からない）。区間がつながった場面どうしでは、前の一言が終わってから次を出す。
+    """
+    overlaps = fades([seg for _, seg in plan], fade)
+    out: list[Comment] = []
+    offset = 0.0  # この区間の頭が、書き出す 1 本の何秒目か
+    for k, (vid, seg) in enumerate(plan):
+        lo = seg.start + (overlaps[k - 1] if k else 0.0)
+        hi = seg.end - (overlaps[k] if k < len(overlaps) else 0.0)
+        free = lo  # 前の一言が終わる秒
+        for s in sorted(scenes, key=lambda s: s.video_seconds):
+            own = span(s, before, after, seg.end, after_whistle)
+            if s.video_id != vid or not s.comment or not seg.start <= own.start < seg.end:
+                continue
+            start, end = max(own.start, free), min(own.end, hi)
+            out.append(Comment(s.comment, offset + start - seg.start, offset + end - seg.start, s.no))
+            free = max(free, end)
+        offset += seg.seconds - (overlaps[k] if k < len(overlaps) else 0.0)
+    return out
+
+
+def comment_problem(c: Comment) -> str | None:
+    """この一言を載せられない理由。載せられるなら None。"""
+    if "\n" in c.text or "\r" in c.text:
+        return "改行が入っています。1 行にしてください"
+    if text_width(c.text) > COMMENT_MAX_WIDTH:
+        return f"長すぎます（全角で {text_width(c.text):g} 字。1 行に収まるのは {COMMENT_MAX_WIDTH:g} 字まで）"
+    if c.seconds < COMMENT_MIN_SECONDS:
+        return (f"出す間が {max(0.0, c.seconds):.1f} 秒しかありません（前後の場面と近すぎます）。"
+                "一言を外すか、前の場面の一言とまとめてください")
+    return None
+
+
+def comment_is_rushed(c: Comment) -> bool:
+    """出す間が、読み切れる速さの目安より短いか。"""
+    return c.seconds < text_width(c.text) / COMMENT_CHARS_PER_SECOND
+
+
+def comment_filters(comments: list[Comment], height: int, font_name: str) -> str:
+    """一言を画面の下の中央に、白い字・黒い縁で 1 行ずつ出す filter。一言は `comment<番号>.txt` から読む。
+
+    位置は画面の高さの 8 割から 9 割弱。スコア表示が下にある配信（styles の bottom-bar・高さの 9 割から）にも重ならない。
+    """
+    size = max(8, round(height / 17))
+    border = max(1, round(size / 12))
+    return ",".join(
+        f"drawtext=fontfile={font_name}:textfile=comment{i}.txt:expansion=none:fontsize={size}:fontcolor=white"
+        f":borderw={border}:bordercolor=black@0.9:x=(w-text_w)/2:y={round(height * 0.8)}:y_align=font"
+        f":enable='between(t,{c.start:.3f},{c.end:.3f})'"
+        for i, c in enumerate(comments))
 
 
 def ffmpeg_exe() -> str:
@@ -113,12 +211,12 @@ def probe(video: Path, exe: str | None = None) -> Probe:
 
 
 def command(inputs: list[tuple[Path, Segment]], out: Path, audio: bool, exe: str, fade: float = FADE_SECONDS,
-            size: tuple[int, int] | None = None, fps: float | None = None) -> list[str]:
+            size: tuple[int, int] | None = None, fps: float | None = None, text: str | None = None) -> list[str]:
     """区間ごとに入力を開き（-ss で頭出し）、1 本にして H.264 / AAC で書き出す。
 
     区間ごとに別の動画を渡せる（試合をまたいでつなぐとき）。そのときは `size` と `fps` で大きさとコマの速さをそろえる
     （xfade はそろっていない映像を重ねられない）。つなぎ目は映像を xfade・音を acrossfade で `fade` 秒重ねる。
-    `fade` が 0 か区間が 1 つなら、concat でそのままつなぐ。
+    `fade` が 0 か区間が 1 つなら、concat でそのままつなぐ。`text` は、つないだ後の映像にかける filter（場面ごとの一言）。
     """
     cmd = [exe, "-hide_banner", "-loglevel", "error", "-y"]
     for video, seg in inputs:
@@ -134,21 +232,24 @@ def command(inputs: list[tuple[Path, Segment]], out: Path, audio: bool, exe: str
     vin = [f"[f{i}]" if fit else f"[{i}:v:0]" for i in range(n)]
     segs = [seg for _, seg in inputs]
     overlaps = fades(segs, fade)
+    joined = "[j]" if text else "[v]"  # 一言は、つないだ後の映像に載せる（秒を書き出す 1 本の頭から数えられる）
     if n == 1 or not any(overlaps):
         streams = "".join(vin[i] + (f"[{i}:a:0]" if audio else "") for i in range(n))
-        flt += f"{streams}concat=n={n}:v=1:a={1 if audio else 0}[v]" + ("[a]" if audio else "")
+        flt += f"{streams}concat=n={n}:v=1:a={1 if audio else 0}{joined}" + ("[a]" if audio else "")
     else:
         # xfade の offset は、それまでにつないだ映像の頭から数える。重ねた分だけ次のつなぎ目が前に寄る
         length, v, a, parts = segs[0].seconds, vin[0], "[0:a:0]", []
         for k in range(1, n):
             d, last = overlaps[k - 1], k == n - 1
-            vo, ao = ("[v]", "[a]") if last else (f"[x{k}]", f"[y{k}]")
+            vo, ao = (joined, "[a]") if last else (f"[x{k}]", f"[y{k}]")
             parts.append(f"{v}{vin[k]}xfade=transition=fade:duration={d:.3f}:offset={length - d:.3f}{vo}")
             if audio:
                 parts.append(f"{a}[{k}:a:0]acrossfade=d={d:.3f}{ao}")
             length += segs[k].seconds - d
             v, a = vo, ao
         flt += ";".join(parts)
+    if text:
+        flt += f";[j]{text}[v]"
     cmd += ["-filter_complex", flt, "-map", "[v]"]
     if audio:
         cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "160k"]
@@ -157,9 +258,9 @@ def command(inputs: list[tuple[Path, Segment]], out: Path, audio: bool, exe: str
 
 
 def render(inputs: list[tuple[Path, Segment]], out: Path, mute: bool = False, fade: float = FADE_SECONDS,
-           exe: str | None = None) -> None:
+           exe: str | None = None, comments: list[Comment] | None = None, font: Path | None = None) -> None:
     """区間ごとの動画を 1 本にして書き出す。別の動画をつなぐときは、最初の動画の大きさとコマの速さにそろえる。
-    音声の無い動画が 1 本でも混じると、切り抜き全体を無音にする。"""
+    音声の無い動画が 1 本でも混じると、切り抜き全体を無音にする。`comments` は画面に載せる場面ごとの一言。"""
     exe = exe or ffmpeg_exe()
     videos = list(dict.fromkeys(video for video, _ in inputs))
     infos = [probe(video, exe) for video in videos]
@@ -168,6 +269,28 @@ def render(inputs: list[tuple[Path, Segment]], out: Path, mute: bool = False, fa
     if len(videos) > 1:
         size, fps = infos[0].size, infos[0].fps
     out.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(command(inputs, out, audio, exe, fade, size=size, fps=fps), capture_output=True, text=True)
+    if not comments:
+        _run(command(inputs, out, audio, exe, fade, size=size, fps=fps))
+        return
+    # フォントと一言はファイルで渡し、その置き場で ffmpeg を動かす。filter の中にパスも一言も書かずに済み、
+    # 空白・: ・' ・\（Windows のパス）の入った値を filter の書き方に合わせて直さなくてよい
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        source = font or FONT
+        font_name = "font" + source.suffix.lower()
+        try:
+            shutil.copyfile(source, work / font_name)
+        except OSError:
+            raise SystemExit(f"フォントのファイルを開けません: {source}") from None
+        for i, c in enumerate(comments):
+            (work / f"comment{i}.txt").write_text(c.text, encoding="utf-8")
+        height = infos[0].size[1] if infos[0].size else 1080
+        text = comment_filters(comments, height, font_name)
+        resolved = [(video.resolve(), seg) for video, seg in inputs]
+        _run(command(resolved, out.resolve(), audio, exe, fade, size=size, fps=fps, text=text), cwd=work)
+
+
+def _run(cmd: list[str], cwd: Path | None = None) -> None:
+    res = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
     if res.returncode != 0:
         raise SystemExit(f"ffmpeg が失敗しました:\n{res.stderr.strip()}")

@@ -3,7 +3,8 @@ import subprocess
 import pytest
 
 from kirinuki import matchdata
-from kirinuki.cut import (FADE_SECONDS, Segment, command, fades, probe, render, seconds_by_video, segments,
+from kirinuki.cut import (FADE_SECONDS, FONT, Comment, Segment, command, comment_filters, comment_is_rushed,
+                          comment_problem, fades, place_comments, probe, render, seconds_by_video, segments, text_width,
                           total_seconds)
 from kirinuki.scenes import Scene, read_scenes, write_scenes
 from kirinuki.select import Filter, apply, parse_pick
@@ -159,3 +160,120 @@ def test_seconds_by_video():
     plan = [("a", Segment(8, 11)), ("a", Segment(12, 15)), ("b", Segment(28, 31))]
     assert seconds_by_video(plan, 0.5) == {"a": 5.5, "b": 3}
     assert total_seconds([seg for _, seg in plan], 0.5) == 8
+
+
+# ---- 場面ごとの一言（一覧の comment の列・handball-project#903） ----------------------------------------------
+
+
+def _scene(no, seconds, comment=None, vid="a", whistle=None):
+    return Scene(no=no, video_seconds=seconds, team="", score="", video_id=vid, comment=comment, whistle_seconds=whistle)
+
+
+def test_scenes_csv_keeps_comments(tmp_path):
+    p = tmp_path / "scenes.csv"
+    write_scenes(p, [_scene(1, 10, "左利きの速攻, 止められない", vid=VIDEO_ID), _scene(2, 20, vid=VIDEO_ID)])
+    assert [x.comment for x in read_scenes(p)] == ["左利きの速攻, 止められない", None]
+    # comment の列の無い一覧（前に書き出したもの）も読める
+    p.write_text("video_seconds\n30\n", encoding="utf-8")
+    assert read_scenes(p)[0].comment is None
+
+
+def test_comments_show_during_their_scene():
+    scenes = [_scene(1, 10, "一つ目"), _scene(2, 30), _scene(3, 50, "三つ目")]
+    segs = segments(scenes, 6, 1)  # 4〜11・24〜31・44〜51。書き出す 1 本では 0〜7・6.5〜13.5・13〜20
+    got = place_comments([("a", seg) for seg in segs], scenes, 6, 1)
+    # つなぎ目で前後の場面が重なっている 0.5 秒は出さない。最初の頭と最後の終わりは重ならないので、端まで出す
+    assert [(c.no, c.text, c.start, c.end) for c in got] == [(1, "一つ目", 0, 6.5), (3, "三つ目", 13.5, 20)]
+    # 重ねないなら、区間の端から端まで
+    assert [(c.start, c.end) for c in place_comments([("a", seg) for seg in segs], scenes, 6, 1, fade=0)] == \
+        [(0, 7), (14, 21)]
+
+
+def test_comments_in_a_merged_segment_take_turns():
+    # 区間がつながった場面（10 秒と 13 秒の得点）は、前の一言を得点の後まで出してから、次の一言を出す
+    scenes = [_scene(1, 10, "一つ目"), _scene(2, 13, "二つ目")]
+    segs = segments(scenes, 6, 1)
+    assert segs == [Segment(4, 14)]
+    got = place_comments([("a", segs[0])], scenes, 6, 1)
+    assert [(c.no, c.start, c.end) for c in got] == [(1, 0, 7), (2, 7, 10)]
+    # 笛の秒がある得点は、笛の後まで出す
+    late = [_scene(1, 10, "一つ目", whistle=11.5), _scene(2, 13, "二つ目")]
+    got = place_comments([("a", segments(late, 6, 1)[0])], late, 6, 1)
+    assert [(c.start, c.end) for c in got] == [(0, 8.5), (8.5, 10)]
+
+
+def test_comments_follow_the_match_of_each_segment():
+    # 試合をまたぐ一覧では、同じ秒の場面が別の試合にもある。一言は自分の試合の区間に出す
+    scenes = [_scene(1, 10, "試合 a", vid="a"), _scene(1, 10, "試合 b", vid="b")]
+    plan = [("b", Segment(4, 11)), ("a", Segment(4, 11))]
+    assert [(c.text, c.start, c.end) for c in place_comments(plan, scenes, 6, 1)] == \
+        [("試合 b", 0, 6.5), ("試合 a", 7, 13.5)]
+
+
+def test_comment_problems():
+    assert text_width("ナイスシュート") == 7 and text_width("7m") == 1 and text_width("左45度") == 3
+    assert comment_problem(Comment("あ" * 20, 0, 7, 1)) is None
+    assert "長すぎます" in comment_problem(Comment("あ" * 21, 0, 7, 1))
+    assert "改行" in comment_problem(Comment("一行目\n二行目", 0, 7, 1))
+    assert "出す間が 0.5 秒" in comment_problem(Comment("短い", 3, 3.5, 1))
+    # 1 秒 4 字より速く読ませる一言は、止めずに注意だけ
+    assert comment_is_rushed(Comment("あ" * 20, 0, 4, 1)) and not comment_is_rushed(Comment("あ" * 20, 0, 5, 1))
+
+
+def test_command_draws_comments_after_joining(tmp_path):
+    # 一言は、つないだ後の映像に載せる。filter にはパスも一言も書かない（ファイルで渡す）
+    text = comment_filters([Comment("一つ目: 100%", 0, 1.5, 1), Comment("二つ目", 2, 4.5, 2)], 1080, "font.otf")
+    assert text == (
+        "drawtext=fontfile=font.otf:textfile=comment0.txt:expansion=none:fontsize=64:fontcolor=white:borderw=5"
+        ":bordercolor=black@0.9:x=(w-text_w)/2:y=864:y_align=font:enable='between(t,0.000,1.500)',"
+        "drawtext=fontfile=font.otf:textfile=comment1.txt:expansion=none:fontsize=64:fontcolor=white:borderw=5"
+        ":bordercolor=black@0.9:x=(w-text_w)/2:y=864:y_align=font:enable='between(t,2.000,4.500)'")
+    segs = _same(tmp_path / "in.mp4", [Segment(1, 3), Segment(10, 13)])
+    flt = command(segs, tmp_path / "out.mp4", False, "ffmpeg", text=text)
+    flt = flt[flt.index("-filter_complex") + 1]
+    assert flt == f"[0:v:0][1:v:0]xfade=transition=fade:duration=0.500:offset=1.500[j];[j]{text}[v]"
+    one = command(segs[:1], tmp_path / "out.mp4", False, "ffmpeg", text=text)
+    assert f"[0:v:0]concat=n=1:v=1:a=0[j];[j]{text}[v]" in one
+
+
+def test_font_ships_with_its_license():
+    # 同梱のフォントは SIL OFL 1.1。ライセンス文を一緒に配る決まり
+    assert FONT.is_file()
+    assert "SIL Open Font License" in (FONT.parent / "OFL.txt").read_text(encoding="utf-8")
+
+
+def _frame(video, seconds):
+    import cv2
+
+    cap = cv2.VideoCapture(str(video))
+    cap.set(cv2.CAP_PROP_POS_MSEC, seconds * 1000)
+    ok, frame = cap.read()
+    cap.release()
+    assert ok
+    return frame.astype(int)
+
+
+def test_render_draws_the_comment_only_in_its_time(tiny_video, tmp_path):
+    # 置き場に空白や ' : が入っていても書き出せる（filter にパスを書かない）
+    out = tmp_path / "it's a: dir"
+    segs = [(tiny_video, Segment(1, 5))]
+    render(segs, out / "plain.mp4")
+    render(segs, out / "said.mp4", comments=[Comment("ナイス: 100%'", 0, 2, 1)])
+    assert probe(out / "said.mp4").seconds == pytest.approx(probe(out / "plain.mp4").seconds, abs=0.05)
+
+    def changed(seconds):
+        a, b = _frame(out / "plain.mp4", seconds), _frame(out / "said.mp4", seconds)
+        return abs(a - b).max(axis=2) > 60
+
+    during, after = changed(1), changed(3)
+    assert after.sum() == 0
+    # 字は画面の下（高さの 8 割から）の中央にだけ出る
+    h, w = during.shape
+    assert during[int(h * 0.75):, w // 4: w * 3 // 4].sum() > 20
+    assert during[: int(h * 0.7)].sum() == 0
+
+
+def test_render_stops_without_the_font(tiny_video, tmp_path):
+    with pytest.raises(SystemExit, match="フォントのファイルを開けません"):
+        render([(tiny_video, Segment(1, 3))], tmp_path / "out.mp4", comments=[Comment("一言", 0, 2, 1)],
+               font=tmp_path / "none.otf")

@@ -274,7 +274,7 @@ def test_scenes_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
     assert "得点者は分かりません" in got.err
     assert "1-0  赤" in got.out and "1-1  青" in got.out and "2-1  赤" in got.out
     rows = out.read_text(encoding="utf-8").splitlines()
-    assert len(rows) == 4 and all(r.endswith(f",score-display,{VIDEO_ID}") for r in rows[1:])
+    assert len(rows) == 4 and all(r.endswith(f",score-display,{VIDEO_ID},") for r in rows[1:])  # 最後は空の comment の列
 
 
 def test_cut_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
@@ -414,3 +414,46 @@ def test_cut_list_needs_the_match_of_each_row(two_matches, tmp_path):
     first, second = two_matches
     with pytest.raises(SystemExit, match="--youtube（abcdefghijk）と違う配信の行があります（-yxwvutsrqp）"):
         _cut_list(_list(tmp_path, (first, 1), (second, 3)), tmp_path, "--youtube", VIDEO_ID, "--dry-run")
+
+
+# ---- 場面ごとの一言（一覧の comment の列・handball-project#903） ----------------------------------------------
+
+
+def _said(tmp_path, match, *rows):
+    """rows は (得点の番号, 一言)。"""
+    path = tmp_path / "list.csv"
+    scenes = cli.matchdata.scenes_from_match(match)
+    write_scenes(path, [dataclasses.replace(scenes[no - 1], comment=text) for no, text in rows])
+    return path
+
+
+def test_cut_shows_and_draws_comments(two_matches, tiny_video, tmp_path, capsys):
+    first, _ = two_matches
+    path = _said(tmp_path, first, (1, "左利きの速攻"), (3, None))
+    assert _cut_list(path, tmp_path, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "一言 1 か所を、その場面の間だけ画面の下に載せます" in out
+    assert "  0.0〜2.5 秒: 左利きの速攻" in out  # 区間 8〜11 秒のうち、次の場面と重なる 0.5 秒の手前まで
+    assert _cut_list(path, tmp_path, f"--video={VIDEO_ID}={tiny_video}") == 0
+    assert probe(tmp_path / "out.mp4").seconds == pytest.approx(5.5, abs=0.3)
+
+
+def test_cut_without_comments_says_nothing_about_them(two_matches, tmp_path, capsys):
+    first, _ = two_matches
+    assert _cut_list(_said(tmp_path, first, (1, None)), tmp_path, "--dry-run") == 0
+    assert "一言" not in capsys.readouterr().out
+
+
+def test_cut_stops_on_a_comment_that_does_not_fit(two_matches, tmp_path, capsys):
+    first, _ = two_matches
+    with pytest.raises(SystemExit, match="番号 1「" + "あ" * 21 + "」: 長すぎます"):
+        _cut_list(_said(tmp_path, first, (1, "あ" * 21)), tmp_path, "--dry-run")
+    # 読み切れる目安より長い一言は、止めずに注意だけ出す
+    assert _cut_list(_said(tmp_path, first, (1, "あ" * 20)), tmp_path, "--dry-run") == 0
+    assert "注意: 番号 1 の一言は、出す間 3.0 秒に対して長め" in capsys.readouterr().err
+
+
+def test_cut_stops_without_the_font_file(two_matches, tmp_path):
+    first, _ = two_matches
+    with pytest.raises(SystemExit, match="フォントのファイルがありません"):
+        _cut_list(_said(tmp_path, first, (1, "一言")), tmp_path, "--dry-run", "--font", str(tmp_path / "none.otf"))
