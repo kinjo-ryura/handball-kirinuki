@@ -274,7 +274,7 @@ def test_scenes_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
     assert "得点者は分かりません" in got.err
     assert "1-0  赤" in got.out and "1-1  青" in got.out and "2-1  赤" in got.out
     rows = out.read_text(encoding="utf-8").splitlines()
-    assert len(rows) == 4 and all(r.endswith(f",score-display,{VIDEO_ID}") for r in rows[1:])
+    assert len(rows) == 4 and all(r.endswith(f",score-display,{VIDEO_ID},") for r in rows[1:])  # 最後は空の comment の列
 
 
 def test_cut_from_the_screen(no_match_data, screen_video, tmp_path, capsys):
@@ -414,3 +414,103 @@ def test_cut_list_needs_the_match_of_each_row(two_matches, tmp_path):
     first, second = two_matches
     with pytest.raises(SystemExit, match="--youtube（abcdefghijk）と違う配信の行があります（-yxwvutsrqp）"):
         _cut_list(_list(tmp_path, (first, 1), (second, 3)), tmp_path, "--youtube", VIDEO_ID, "--dry-run")
+
+
+# ---- 場面ごとの一言（一覧の comment の列・handball-project#903） ----------------------------------------------
+
+
+def _said(tmp_path, match, *rows):
+    """rows は (得点の番号, 一言)。"""
+    path = tmp_path / "list.csv"
+    scenes = cli.matchdata.scenes_from_match(match)
+    write_scenes(path, [dataclasses.replace(scenes[no - 1], comment=text) for no, text in rows])
+    return path
+
+
+def test_cut_shows_and_draws_comments(two_matches, tiny_video, tmp_path, capsys):
+    first, _ = two_matches
+    path = _said(tmp_path, first, (1, "左利きの速攻"), (3, None))
+    assert _cut_list(path, tmp_path, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "一言 1 か所を、その場面の間だけ画面の左下に載せます" in out
+    assert "  0.0〜2.5 秒: 左利きの速攻" in out  # 区間 8〜11 秒のうち、次の場面と重なる 0.5 秒の手前まで
+    assert _cut_list(path, tmp_path, f"--video={VIDEO_ID}={tiny_video}") == 0
+    assert probe(tmp_path / "out.mp4").seconds == pytest.approx(5.5, abs=0.3)
+
+
+def test_cut_without_comments_says_nothing_about_them(two_matches, tmp_path, capsys):
+    first, _ = two_matches
+    assert _cut_list(_said(tmp_path, first, (1, None)), tmp_path, "--dry-run") == 0
+    assert "一言" not in capsys.readouterr().out
+
+
+def test_cut_stops_on_a_comment_that_does_not_fit(two_matches, tmp_path, capsys):
+    first, _ = two_matches
+    with pytest.raises(SystemExit, match="番号 1「" + "あ" * 41 + "」: 長すぎます"):
+        _cut_list(_said(tmp_path, first, (1, "あ" * 41)), tmp_path, "--dry-run")
+    # 読み切れる目安より長い一言は、止めずに注意だけ出す
+    assert _cut_list(_said(tmp_path, first, (1, "あ" * 20)), tmp_path, "--dry-run") == 0
+    assert "注意: 番号 1 の一言は、出す間 3.0 秒に対して長め" in capsys.readouterr().err
+
+
+def test_cut_stops_without_the_font_file(two_matches, tmp_path):
+    first, _ = two_matches
+    with pytest.raises(SystemExit, match="フォントのファイルがありません"):
+        _cut_list(_said(tmp_path, first, (1, "一言")), tmp_path, "--dry-run", "--font", str(tmp_path / "none.otf"))
+
+
+# ---- 選手の札（--cards） ------------------------------------------------------------------------
+
+def _card_png(tmp_path):
+    import cv2
+    import numpy as np
+
+    img = np.zeros((306, 820, 4), np.uint8)
+    img[120:296, 10:780] = (255, 0, 255, 255)
+    cv2.imwrite(str(tmp_path / "card.png"), img)
+    return tmp_path / "card.png"
+
+
+def test_cut_overlays_the_card_of_the_scorer(tiny_video, short_match, tmp_path, capsys, monkeypatch):
+    png = _card_png(tmp_path)
+    asked = []
+
+    def resolve(video, vid, match, wanted, cache_dir, progress=None):
+        asked.append((vid, wanted, cache_dir))
+        return {("home", 7): png}   # アウェイの 9 番の札は配信に出ていない
+
+    monkeypatch.setattr(cli.cards_mod, "has_sightings", lambda cache_dir, vid: True)
+    monkeypatch.setattr(cli.cards_mod, "resolve", resolve)
+    # 得点 1（アウェイ 9 番）・2（ホーム 7 番）・4（得点者なし）
+    assert _cut(tiny_video, short_match, tmp_path, "--pick", "1,2,4", "--cards", "--card-cache", str(tmp_path / "c")) == 0
+    out = capsys.readouterr().out
+    assert asked == [(VIDEO_ID, {("home", 7), ("away", 9)}, tmp_path / "c")]
+    assert "選手の札 1 か所を、その選手の場面の間だけ画面の右下に重ねます（--cards）" in out
+    assert "番号 1（9 鈴木 次郎）: 配信からこの選手の札を作れませんでした（札なし）" in out
+    assert "番号 4（得点者が分からない）: 配信からこの選手の札を作れませんでした（札なし）" in out
+    assert (tmp_path / "out.mp4").is_file()
+
+
+def test_cut_dry_run_does_not_read_the_video_for_cards(tiny_video, short_match, tmp_path, capsys, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("--dry-run で配信を読みました")
+
+    monkeypatch.setattr(cli.cards_mod, "resolve", refuse)
+    cache = ["--cards", "--card-cache", str(tmp_path / "c")]
+    assert _cut(tiny_video, short_match, tmp_path, "--pick", "1", "--dry-run", *cache) == 0
+    assert "札は書き出すときに配信の動画から読みます（初回は試合 1 本で数分）" in capsys.readouterr().out
+    # 動画を渡さない --dry-run でも止まらない
+    assert cli.main(["cut", "--youtube", VIDEO_ID, "--match", str(short_match), "--ledger", str(tmp_path / "ledger"),
+                     "--out", str(tmp_path / "out.mp4"), "--pick", "1", "--dry-run", *cache]) == 0
+    assert "札は書き出すときに配信の動画から読みます" in capsys.readouterr().out
+
+
+def test_cut_without_cards_option_says_nothing_about_cards(tiny_video, short_match, tmp_path, capsys):
+    assert _cut(tiny_video, short_match, tmp_path, "--pick", "1", "--dry-run") == 0
+    assert "札" not in capsys.readouterr().out
+
+
+def test_cut_from_the_screen_has_no_cards(no_match_data, screen_video, tmp_path, capsys):
+    assert _screen(["cut", str(screen_video), "--out", str(tmp_path / "out.mp4"), "--pick", "1", "--dry-run", "--cards",
+                    "--card-cache", str(tmp_path / "c"), "--ledger", str(tmp_path / "ledger")], tmp_path) == 0
+    assert "試合データの無い試合なので、どの選手の札かを確かめられません（札なし）" in capsys.readouterr().out

@@ -15,7 +15,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import caption, matchdata, rules as rules_mod, scoreboard
-from .cut import (AFTER_WHISTLE_SECONDS, FADE_SECONDS, Segment, fades, probe, render, seconds_by_video, segments,
+from . import cards as cards_mod
+from .cut import (AFTER_WHISTLE_SECONDS, COMMENT_CHARS_PER_SECOND, FADE_SECONDS, CardOverlay, Comment, Segment,
+                  comment_is_rushed, place_cards, scene_windows, wrap,
+                  comment_problem, fades, place_comments, probe, render, seconds_by_video, segments, text_width,
                   total_seconds)
 from .scenes import Scene, format_clock, read_scenes, write_scenes
 from .select import Filter, apply, parse_pick
@@ -24,6 +27,7 @@ from .youtube import video_id
 DEFAULT_RULES = "nihon-senshuken-2026"
 DEFAULT_LEDGER = Path.home() / ".kirinuki" / "ledger"  # 試合ごとのファイル。前の ledger.json は最初に移す（handball-project#889）
 DEFAULT_READS = Path.home() / ".kirinuki" / "reads"
+DEFAULT_CARDS = Path.home() / ".kirinuki" / "cards"  # 配信から読んだ選手の札（動画 ID ごと）
 ISSUES_URL = "https://github.com/kinjo-ryura/handball-kirinuki/issues"
 SCREEN_ONLY = "画面のスコア表示から拾った場面には、得点者と試合時計がありません。--pick か --team で選んでください。"
 SCREEN_HINT ="手元の動画を --video で渡すと、画面のスコア表示から得点の場面を拾います（得点者は出ません）。"
@@ -214,6 +218,69 @@ def _check_pick(scenes: list[Scene], pick: str) -> None:
                          "一覧の no の列を振り直すか、使う行だけの一覧を渡してください。")
 
 
+def _comments(args, plan: list[tuple[str, Segment]], chosen: list[Scene], narrow: set[int] | None = None) -> list[Comment]:
+    """画面に載せる一言と、出す間。載せられない一言（長すぎる・出す間が無い）があれば、書き出す前に止まる。"""
+    comments = place_comments(plan, chosen, args.before, args.after, args.fade, args.after_whistle, narrow)
+    bad = [f"  番号 {c.no}「{c.text}」: {why}" for c in comments if (why := comment_problem(c))]
+    if bad:
+        raise SystemExit("載せられない一言があります（一覧の comment の列）。\n" + "\n".join(bad))
+    if comments and args.font and not Path(args.font).is_file():
+        raise SystemExit(f"フォントのファイルがありません: {args.font}")
+    return comments
+
+
+def _cards(args, plan: list[tuple[str, Segment]], chosen: list[Scene], games: dict, videos: dict[str, Path],
+           ) -> tuple[list[CardOverlay], list[str], set[int]]:
+    """重ねる選手の札と、札を出せない場面の説明と、札が出る（出るかもしれない）場面の番号。
+    札は、配信に出たその選手の札だけを使う（別の選手の札を出さない）。
+
+    動画が手元に無い（--dry-run）試合は、前に読んだ結果が残っていなければ決められない。
+    """
+    cache = Path(args.card_cache)
+    images: dict[int, Path] = {}   # 場面の番号 → 札の画像
+    notes: list[str] = []
+    maybe: set[int] = set()        # まだ配信を読んでいなくて、札が出るかが決まらない場面
+    for vid in dict.fromkeys(v for v, _ in plan):
+        mine = [s for s in chosen if s.video_id == vid]
+        match = games[vid][0]
+        if match is None:
+            notes.append(f"動画 {vid}: 試合データの無い試合なので、どの選手の札かを確かめられません（札なし）")
+            continue
+        keys = {s.no: (cards_mod.team_key(match, s.team), s.jersey) for s in mine}
+        wanted = {k for k in keys.values() if k[0] and k[1] is not None}
+        if vid not in videos:
+            notes.append(f"動画 {vid}: 札は書き出すときに配信の動画から読みます")
+            maybe |= {s.no for s in mine}
+            continue
+        if not cards_mod.has_sightings(cache, vid):
+            if args.dry_run:
+                notes.append(f"動画 {vid}: 札は書き出すときに配信の動画から読みます（初回は試合 1 本で数分）")
+                maybe |= {s.no for s in mine}
+                continue
+            total = probe(videos[vid]).seconds
+            print("選手の札を配信の動画から読みます（初回だけ。試合 1 本で数分）。", file=sys.stderr)
+
+            def progress(done: float) -> None:
+                if sys.stderr.isatty():
+                    print(f"\r  選手の札を読んでいます… {min(100, done / total * 100):3.0f}%", end="", file=sys.stderr, flush=True)
+        else:
+            progress = None
+        got = cards_mod.resolve(videos[vid], vid, match, wanted, cache, progress=progress)
+        if progress and sys.stderr.isatty():
+            print(file=sys.stderr)
+        for s in mine:
+            if keys[s.no] in got:
+                images[s.no] = got[keys[s.no]]
+            else:
+                who = f"{s.jersey} {s.scorer}" if s.scorer else "得点者が分からない"
+                notes.append(f"番号 {s.no}（{who}）: 配信からこの選手の札を作れませんでした（札なし）")
+    width, right, bottom = cards_mod.geometry()
+    windows = scene_windows(plan, [s for s in chosen if s.no in images and s.video_id], args.before, args.after,
+                            args.fade, args.after_whistle)
+    placed = place_cards([(images[s.no], start, end) for s, start, end in windows])
+    return [CardOverlay(image, start, end, width, right, bottom) for image, start, end in placed], notes, set(images) | maybe
+
+
 def cmd_cut(args) -> int:
     plain, by_id = _video_args(args)
     if plain is None and not by_id and not args.dry_run:
@@ -280,6 +347,9 @@ def cmd_cut(args) -> int:
             f"{len(chosen)} 場面で {total:.0f} 秒になり、1 本の上限 {rules.max_clip_seconds:.0f} 秒を超えます。"
             f"場面を減らすか、--before / --after を短くしてください。"
         )
+    # 札が出る場面の一言は、札を避けて短い行に折る。札は先に決める
+    overlays, card_notes, carded = _cards(args, plan, chosen, games, videos) if args.cards else ([], [], set())
+    comments = _comments(args, plan, chosen, carded)
     out = Path(args.out)
     ledger = rules_mod.Ledger(Path(args.ledger))
     share = seconds_by_video(plan, args.fade)  # この 1 本のうち試合ごとの分。1 試合なら total と同じ
@@ -298,6 +368,18 @@ def cmd_cut(args) -> int:
     joins = fades(segs, args.fade)
     if any(joins):
         print(f"つなぎ目 {len(joins)} か所で前後の場面を {max(joins):g} 秒ずつ重ねます（--fade 0 で重ねずに切り替える）")
+    if comments:
+        print(f"一言 {len(comments)} か所を、その場面の間だけ画面の左下に載せます（一覧の comment の列）")
+        for c in comments:
+            print(f"  {c.start:.1f}〜{c.end:.1f} 秒: {' / '.join(wrap(c.text, c.width))}")
+            if comment_is_rushed(c):
+                print(f"注意: 番号 {c.no} の一言は、出す間 {c.seconds:.1f} 秒に対して長めです"
+                      f"（読み切れる目安は 1 秒 {COMMENT_CHARS_PER_SECOND:g} 字で、{text_width(c.text):g} 字あります）。"
+                      "書き出したら読み切れるかを見てください。", file=sys.stderr)
+    if args.cards:
+        print(f"選手の札 {len(overlays)} か所を、その選手の場面の間だけ画面の右下に重ねます（--cards）")
+        for line in card_notes:
+            print(f"  {line}")
     # 合計は 1 本ずつの長さを足す（別の切り抜きと重なる区間も両方で数える）。足し算をエージェントにさせない
     limit = f"上限 {rules.max_match_seconds:.0f} 秒"
     if multi:
@@ -311,7 +393,8 @@ def cmd_cut(args) -> int:
         for vid, seg in plan:
             print(f"  {name(vid) + '  ' if multi else ''}{seg.start:.1f}〜{seg.end:.1f} 秒")
     else:
-        render([(videos[vid], seg) for vid, seg in plan], out, mute=args.mute, fade=args.fade)
+        render([(videos[vid], seg) for vid, seg in plan], out, mute=args.mute, fade=args.fade,
+               comments=comments, font=Path(args.font) if args.font else None, cards=overlays)
         for vid in used:
             ledger.record(vid, str(out.resolve()), share[vid])
         print(f"書き出しました: {out}")
@@ -398,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--video", dest="videos", action="append", metavar="動画ID=ファイル",
                     help="試合ごとの手元の配信の動画ファイル（試合をまたぐとき、試合の数だけ繰り返す）。"
                          "動画 ID が - で始まることがあるので --video=動画ID=ファイル と = でつなぐ")
-    sp.add_argument("--scenes", help="場面の一覧（CSV）。行ごとの video_id で試合が決まり、試合をまたいでつなげる。"
+    sp.add_argument("--scenes", help="場面の一覧（CSV）。行ごとの video_id で試合が決まり、試合をまたいでつなげる。comment の列の一言は、その場面の間だけ画面に載る。"
                                      "選び方を省くと全部の行を使う。省略すると試合データから取る")
     sp.add_argument("--out", required=True, help="書き出す動画（.mp4）")
     sp.add_argument("--pick", help="一覧の番号（例 1,3,5-9）")
@@ -419,6 +502,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--fade", type=_seconds, default=FADE_SECONDS,
                     help=f"つなぎ目で前後の場面を重ねる秒（既定 {FADE_SECONDS:g}。0 で重ねずに切り替える）")
     sp.add_argument("--mute", action="store_true", help="試合の音声を消す")
+    sp.add_argument("--font", help="一言（一覧の comment の列）の字に使うフォントのファイル（既定は同梱の Noto Sans JP Bold）")
+    sp.add_argument("--cards", action="store_true",
+                    help="配信の画面に出る選手の札（背番号・名前・顔写真）を、その選手の得点の場面に重ねる（試合データのある試合だけ。初回は配信を読むのに数分）")
+    sp.add_argument("--card-cache", default=str(DEFAULT_CARDS), help=argparse.SUPPRESS)
     sp.add_argument("--ledger", default=str(DEFAULT_LEDGER), help=argparse.SUPPRESS)
     sp.add_argument("--dry-run", action="store_true", help="書き出さずに区間と長さだけ見る")
     sp.set_defaults(func=cmd_cut)
