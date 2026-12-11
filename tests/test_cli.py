@@ -432,7 +432,7 @@ def test_cut_shows_and_draws_comments(two_matches, tiny_video, tmp_path, capsys)
     path = _said(tmp_path, first, (1, "左利きの速攻"), (3, None))
     assert _cut_list(path, tmp_path, "--dry-run") == 0
     out = capsys.readouterr().out
-    assert "一言 1 か所を、その場面の間だけ画面の下に載せます" in out
+    assert "一言 1 か所を、その場面の間だけ画面の左下に載せます" in out
     assert "  0.0〜2.5 秒: 左利きの速攻" in out  # 区間 8〜11 秒のうち、次の場面と重なる 0.5 秒の手前まで
     assert _cut_list(path, tmp_path, f"--video={VIDEO_ID}={tiny_video}") == 0
     assert probe(tmp_path / "out.mp4").seconds == pytest.approx(5.5, abs=0.3)

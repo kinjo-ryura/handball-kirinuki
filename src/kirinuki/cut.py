@@ -93,12 +93,16 @@ def seconds_by_video(plan: list[tuple[str, Segment]], fade: float = FADE_SECONDS
 # 同梱のフォント（Noto Sans JP Bold・SIL OFL 1.1。ライセンス文は同じ場所の OFL.txt）。同梱の ffmpeg は日本語のフォントを
 # 名前で探せないので、ファイルを直に渡す。OS のフォントに頼らないので、どこで書き出しても同じ見た目と字の幅になる
 FONT = Path(__file__).parent / "fonts" / "NotoSansJP-Bold.otf"
-# 1 行に収める長さ（全角 1 字を 1、半角を 0.5 と数える）。字の大きさは画面の高さの 1/17 で、16:9 なら 20 字が幅の 2/3
+# 1 行に収める長さ（全角 1 字を 1、半角を 0.5 と数える）。字の大きさは画面の高さの約 1/19 で、16:9 なら 20 字の帯が幅の 2/3
 COMMENT_MAX_WIDTH = 20.0
 # 読み切れる速さの目安（字幕の慣行の「1 秒 4 文字」）。出す間がこれより短い一言は注意を出す
 COMMENT_CHARS_PER_SECOND = 4.0
 # 出す間がこれより短い一言は読めないので、書き出す前に止める
 COMMENT_MIN_SECONDS = 1.0
+# 一言が薄く出て、薄く消えるのにかける秒（パッと出てパッと消えると、字幕の出入りが目に付く）
+COMMENT_FADE_SECONDS = 0.2
+# 帯の左端の線の色
+COMMENT_ACCENT = "0xFFD400"
 
 
 @dataclass(frozen=True)
@@ -163,17 +167,28 @@ def comment_is_rushed(c: Comment) -> bool:
 
 
 def comment_filters(comments: list[Comment], height: int, font_name: str) -> str:
-    """一言を画面の下の中央に、白い字・黒い縁で 1 行ずつ出す filter。一言は `comment<番号>.txt` から読む。
+    """一言を画面の左下に、半透明の黒い帯と白い字で 1 行ずつ出す filter。帯の左端に色の線を付け、薄く出て薄く消える。
 
-    位置は画面の高さの 8 割から 9 割弱。スコア表示が下にある配信（styles の bottom-bar・高さの 9 割から）にも重ならない。
+    一言は `comment<番号>.txt` から、色の線は空白 1 字の `accent.txt` から読む（線も drawtext の帯で描く。字と同じ
+    フォントの高さになるので、フォントを替えても帯と線の高さがそろう）。場面の紹介の札として隅に置く（中央の下は
+    手前の選手に重なる）。スコア表示が下にある配信（styles の bottom-bar）では、長い一言がスコア表示に重なる。
     """
-    size = max(8, round(height / 17))
-    border = max(1, round(size / 12))
-    return ",".join(
-        f"drawtext=fontfile={font_name}:textfile=comment{i}.txt:expansion=none:fontsize={size}:fontcolor=white"
-        f":borderw={border}:bordercolor=black@0.9:x=(w-text_w)/2:y={round(height * 0.8)}:y_align=font"
-        f":enable='between(t,{c.start:.3f},{c.end:.3f})'"
-        for i, c in enumerate(comments))
+    def px(n: float) -> int:  # 1080p での大きさを、書き出す映像の高さに合わせる
+        return max(1, round(height * n / 1080))
+
+    size, pad_v, pad_h, line, left, y = max(8, px(58)), px(22), px(44), max(2, px(10)), px(40), px(950)
+    common = f"fontfile={font_name}:expansion=none:fontsize={size}:fontcolor=white:box=1:y={y}:y_align=font"
+    out = []
+    for i, c in enumerate(comments):
+        f = min(COMMENT_FADE_SECONDS, c.seconds / 2)
+        show = (f":alpha='if(lt(t,{c.start + f:.3f}),(t-{c.start:.3f})/{f:.3f},"
+                f"if(gt(t,{c.end - f:.3f}),({c.end:.3f}-t)/{f:.3f},1))'" if f > 0 else "")
+        show += f":enable='between(t,{c.start:.3f},{c.end:.3f})'"
+        out.append(f"drawtext={common}:textfile=comment{i}.txt:boxcolor=black@0.8:boxborderw={pad_v}|{pad_h}"
+                   f":x={left + line + pad_h}{show}")
+        out.append(f"drawtext={common}:textfile=accent.txt:boxcolor={COMMENT_ACCENT}:boxborderw={pad_v}|0:boxw={line}"
+                   f":x={left}{show}")
+    return ",".join(out)
 
 
 def ffmpeg_exe() -> str:
@@ -284,6 +299,7 @@ def render(inputs: list[tuple[Path, Segment]], out: Path, mute: bool = False, fa
             raise SystemExit(f"フォントのファイルを開けません: {source}") from None
         for i, c in enumerate(comments):
             (work / f"comment{i}.txt").write_text(c.text, encoding="utf-8")
+        (work / "accent.txt").write_text(" ", encoding="utf-8")
         height = infos[0].size[1] if infos[0].size else 1080
         text = comment_filters(comments, height, font_name)
         resolved = [(video.resolve(), seg) for video, seg in inputs]

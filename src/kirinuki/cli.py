@@ -312,7 +312,7 @@ def cmd_cut(args) -> int:
     if any(joins):
         print(f"つなぎ目 {len(joins)} か所で前後の場面を {max(joins):g} 秒ずつ重ねます（--fade 0 で重ねずに切り替える）")
     if comments:
-        print(f"一言 {len(comments)} か所を、その場面の間だけ画面の下に載せます（一覧の comment の列）")
+        print(f"一言 {len(comments)} か所を、その場面の間だけ画面の左下に載せます（一覧の comment の列）")
         for c in comments:
             print(f"  {c.start:.1f}〜{c.end:.1f} 秒: {c.text}")
             if comment_is_rushed(c):

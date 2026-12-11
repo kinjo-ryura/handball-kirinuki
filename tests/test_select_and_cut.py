@@ -223,11 +223,18 @@ def test_comment_problems():
 def test_command_draws_comments_after_joining(tmp_path):
     # 一言は、つないだ後の映像に載せる。filter にはパスも一言も書かない（ファイルで渡す）
     text = comment_filters([Comment("一つ目: 100%", 0, 1.5, 1), Comment("二つ目", 2, 4.5, 2)], 1080, "font.otf")
-    assert text == (
-        "drawtext=fontfile=font.otf:textfile=comment0.txt:expansion=none:fontsize=64:fontcolor=white:borderw=5"
-        ":bordercolor=black@0.9:x=(w-text_w)/2:y=864:y_align=font:enable='between(t,0.000,1.500)',"
-        "drawtext=fontfile=font.otf:textfile=comment1.txt:expansion=none:fontsize=64:fontcolor=white:borderw=5"
-        ":bordercolor=black@0.9:x=(w-text_w)/2:y=864:y_align=font:enable='between(t,2.000,4.500)'")
+    common = "drawtext=fontfile=font.otf:expansion=none:fontsize=58:fontcolor=white:box=1:y=950:y_align=font"
+    # 左下の半透明の帯と、その左端の色の線。0.2 秒で薄く出て、薄く消える
+    show = [":alpha='if(lt(t,0.200),(t-0.000)/0.200,if(gt(t,1.300),(1.500-t)/0.200,1))':enable='between(t,0.000,1.500)'",
+            ":alpha='if(lt(t,2.200),(t-2.000)/0.200,if(gt(t,4.300),(4.500-t)/0.200,1))':enable='between(t,2.000,4.500)'"]
+    assert text.split(",drawtext=") == [x.removeprefix("drawtext=") if n else x for n, x in enumerate([
+        f"{common}:textfile=comment0.txt:boxcolor=black@0.8:boxborderw=22|44:x=94{show[0]}",
+        f"{common}:textfile=accent.txt:boxcolor=0xFFD400:boxborderw=22|0:boxw=10:x=40{show[0]}",
+        f"{common}:textfile=comment1.txt:boxcolor=black@0.8:boxborderw=22|44:x=94{show[1]}",
+        f"{common}:textfile=accent.txt:boxcolor=0xFFD400:boxborderw=22|0:boxw=10:x=40{show[1]}",
+    ])]
+    # 映像の高さに合わせて、字と帯の大きさを変える
+    assert ":fontsize=39:" in comment_filters([Comment("一言", 0, 2, 1)], 720, "font.otf")
     segs = _same(tmp_path / "in.mp4", [Segment(1, 3), Segment(10, 13)])
     flt = command(segs, tmp_path / "out.mp4", False, "ffmpeg", text=text)
     flt = flt[flt.index("-filter_complex") + 1]
@@ -267,10 +274,10 @@ def test_render_draws_the_comment_only_in_its_time(tiny_video, tmp_path):
 
     during, after = changed(1), changed(3)
     assert after.sum() == 0
-    # 字は画面の下（高さの 8 割から）の中央にだけ出る
+    # 帯は画面の左下にだけ出る
     h, w = during.shape
-    assert during[int(h * 0.75):, w // 4: w * 3 // 4].sum() > 20
-    assert during[: int(h * 0.7)].sum() == 0
+    assert during[int(h * 0.8):, : w // 2].sum() > 20
+    assert during[: int(h * 0.75)].sum() == 0
 
 
 def test_render_stops_without_the_font(tiny_video, tmp_path):
